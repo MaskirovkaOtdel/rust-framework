@@ -1145,6 +1145,47 @@ async fn token_usage_reporting_matches_provider_and_protocol_contracts() {
 }
 
 #[tokio::test]
+async fn openai_responses_stream_truncated_eof_is_an_error_not_stop() {
+    use laravel::ai::ProviderError;
+
+    let app = test_app();
+    app.scope(async || {
+        // The connection drops after text deltas but before any terminal
+        // event (`response.completed` / `response.incomplete` /
+        // `response.failed`): the partial text must not finish as `Stop`.
+        let truncated_sse = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_t1\",\"model\":\"gpt-6.2-sol\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"Partial ans\"}\n\n",
+        );
+
+        let _http_fake = client::fake()
+            .with(
+                "https://truncated.openai.test/v1/responses",
+                client::response().body(truncated_sse),
+            )
+            .prevent_stray_requests();
+
+        let err = ai::prompt("Hi")
+            .provider(OpenAi::with_api_key("sk-oai-test").base_url("https://truncated.openai.test/v1"))
+            .stream()
+            .finish()
+            .await
+            .unwrap_err();
+        let provider_err = err
+            .downcast_ref::<ProviderError>()
+            .expect("truncated EOF should downcast to ProviderError");
+        assert_eq!(provider_err.provider, "openai");
+        assert!(
+            provider_err.message.contains("without a terminal event"),
+            "unexpected message: {}",
+            provider_err.message
+        );
+        assert!(provider_err.failoverable);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn openai_responses_wire_adapter_and_provider_failover() {
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))

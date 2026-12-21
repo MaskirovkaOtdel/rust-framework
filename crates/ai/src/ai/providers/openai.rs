@@ -583,11 +583,12 @@ impl TextProvider for OpenAiProvider {
                         }
                         None => {
                             if !state.finished {
-                                state.emit_finish(&mut pending_events);
-                                if !pending_events.is_empty() {
-                                    let next = pending_events.remove(0);
-                                    return Some((next, (sse, state, pending_events, true)));
-                                }
+                                // EOF without a terminal event (`response.completed`,
+                                // `response.incomplete`, or `response.failed`) means the
+                                // connection dropped mid-response. The partial output is
+                                // not a completed step, so surface an error instead of
+                                // emitting a finish with the default `Stop` reason.
+                                return Some((Err(state.truncated_stream_error()), (sse, state, pending_events, true)));
                             }
                             return None;
                         }
@@ -835,6 +836,17 @@ impl OpenAiStreamState {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Error surfaced when the SSE stream ends before any terminal event
+    /// (`response.completed`, `response.incomplete`, or `response.failed`).
+    fn truncated_stream_error(&self) -> Error {
+        Error::from(ProviderError::new(
+            &self.provider,
+            None,
+            "OpenAI Responses stream ended without a terminal event",
+            true,
+        ))
     }
 
     fn emit_finish(&mut self, out: &mut Vec<Result<StepEvent>>) {
@@ -1147,6 +1159,53 @@ fn map_openai_finish(status: &str, incomplete_reason: Option<&str>, has_tool_cal
         ("cancelled", _) => FinishReason::Cancelled,
         ("failed", _) => FinishReason::Error,
         _ => FinishReason::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_stream_state_is_unfinished_and_yields_an_error() {
+        let mut state = OpenAiStreamState::new("openai".to_owned(), "gpt-test".to_owned());
+        let mut out = Vec::new();
+        state
+            .handle_event(
+                &json!({"type": "response.created", "response": {"id": "resp_1", "model": "gpt-test"}}),
+                &mut out,
+            )
+            .unwrap();
+        state
+            .handle_event(
+                &json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Partial ans"}),
+                &mut out,
+            )
+            .unwrap();
+
+        // No terminal event arrived, so the step has not finished and the
+        // EOF path must surface an error rather than a `Stop` finish.
+        assert!(!state.finished);
+        let err = state.truncated_stream_error();
+        let provider_err = err.downcast_ref::<ProviderError>().expect("ProviderError");
+        assert_eq!(provider_err.provider, "openai");
+        assert!(provider_err.message.contains("without a terminal event"));
+        assert!(provider_err.failoverable);
+    }
+
+    #[test]
+    fn completed_stream_state_is_finished() {
+        let mut state = OpenAiStreamState::new("openai".to_owned(), "gpt-test".to_owned());
+        let mut out = Vec::new();
+        state
+            .handle_event(
+                &json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed"}}),
+                &mut out,
+            )
+            .unwrap();
+
+        assert!(state.finished);
+        assert!(matches!(out.last(), Some(Ok(StepEvent::Finish(step))) if step.finish_reason == FinishReason::Stop));
     }
 }
 
