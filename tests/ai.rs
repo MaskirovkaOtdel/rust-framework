@@ -1746,6 +1746,106 @@ async fn gemini_interactions_wire_adapter_handles_json_sse_tools_citations_and_e
 }
 
 #[tokio::test]
+async fn gemini_stream_truncated_eof_errors_and_partial_tool_call_never_executes() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            let mut ai = Ai::default();
+            ai.add_provider(
+                "gemini",
+                Gemini::with_api_key("gem-test-key").base_url("https://gemini.local.test/v1beta"),
+            );
+            config.set(ai);
+        })
+        .create();
+
+    app.scope(async || {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let tool = Tool::dynamic(
+            "lookup_weather",
+            "Look up weather.",
+            json!({ "type": "object", "properties": { "addr": { "type": "string" } } }),
+            move |_ctx, _args| {
+                let calls_clone = Arc::clone(&calls_clone);
+                async move {
+                    calls_clone.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolOutput::Text("sunny".into()))
+                }
+            },
+        );
+
+        let sse_event = |payload: Value| format!("data: {}\n\n", payload);
+        // Partial function call, then the connection just closes: no
+        // `interaction.completed` and the arguments JSON never finishes.
+        let truncated = [
+            json!({"event_type":"step.start","index":0,"step":{"type":"function_call","id":"fc_trunc","name":"lookup_weather"}}),
+            json!({"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"addr\": \"x"}}),
+        ]
+        .iter()
+        .map(|p| sse_event(p.clone()))
+        .collect::<String>();
+        // Same partial call, but the stream does complete with `incomplete`:
+        // the call must be dropped, not executed with `{}` arguments.
+        let completed_incomplete = [
+            json!({"event_type":"step.start","index":0,"step":{"type":"function_call","id":"fc_trunc","name":"lookup_weather"}}),
+            json!({"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"addr\": \"x"}}),
+            json!({"event_type":"interaction.completed","interaction":{"id":"int_trunc","model":"gemini-4-hydrogen","status":"incomplete","usage":{"total_input_tokens":3,"total_output_tokens":1}}}),
+        ]
+        .iter()
+        .map(|p| sse_event(p.clone()))
+        .collect::<String>();
+
+        let _http_fake = client::fake()
+            .with(
+                "https://gemini.local.test/v1beta/interactions?alt=sse",
+                client::sequence()
+                    .push(
+                        client::response()
+                            .header("content-type", "text/event-stream")
+                            .body(truncated),
+                    )
+                    .push(
+                        client::response()
+                            .header("content-type", "text/event-stream")
+                            .body(completed_incomplete),
+                    ),
+            )
+            .prevent_stray_requests();
+
+        let err = ai::agent("Use the tool.")
+            .provider("gemini")
+            .tools(Tools::new().with(tool.clone()))
+            .prompt("Look up the weather")
+            .stream()
+            .finish()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("interaction.completed"),
+            "expected truncated-stream error, got: {err}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "partial tool call must not execute");
+
+        let finished = ai::agent("Use the tool.")
+            .provider("gemini")
+            .tools(Tools::new().with(tool))
+            .prompt("Look up the weather")
+            .stream()
+            .finish()
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "partial tool call must not execute");
+        assert!(
+            finished.steps.iter().all(|step| step.tool_calls.is_empty()),
+            "finished step must not carry the truncated call: {:?}",
+            finished.steps
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn runtime_byok_providers_failover_custom_instances_and_fakes() {
     let app = test_app();
 

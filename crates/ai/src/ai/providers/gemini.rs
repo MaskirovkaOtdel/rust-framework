@@ -1164,6 +1164,20 @@ impl TextProvider for GeminiProvider {
                         }
                         None => {
                             if !state.finished {
+                                // EOF without `interaction.completed` means the stream was
+                                // truncated: never fabricate a finish (a partial tool call
+                                // in flight must not be presented as complete).
+                                if state.final_interaction.is_none() {
+                                    return Some((
+                                        Err(Error::from(ProviderError::new(
+                                            &state.provider,
+                                            None,
+                                            "Gemini stream ended before `interaction.completed`",
+                                            false,
+                                        ))),
+                                        (sse, state, pending_events, true),
+                                    ));
+                                }
                                 state.emit_finish(&mut pending_events);
                                 if !pending_events.is_empty() {
                                     let next = pending_events.remove(0);
@@ -1388,9 +1402,8 @@ impl GeminiStreamState {
         }
 
         let final_payload = self.final_interaction.as_ref().unwrap_or(&Value::Null);
-        let (pre_finish_reason, _) = extract_finish_reason(final_payload, false);
 
-        let steps: Vec<Value> = if self.steps.is_empty() {
+        let mut steps: Vec<Value> = if self.steps.is_empty() {
             final_payload
                 .get("steps")
                 .and_then(Value::as_array)
@@ -1400,8 +1413,10 @@ impl GeminiStreamState {
             self.steps
                 .iter()
                 .filter(|(idx, step)| {
-                    if pre_finish_reason == FinishReason::Length
-                        && step.get("type").and_then(Value::as_str) == Some("function_call")
+                    // A function call whose accumulated arguments never parsed is
+                    // incomplete, whatever the finish reason: drop it so it is
+                    // never executed with fabricated `{}` arguments.
+                    if step.get("type").and_then(Value::as_str) == Some("function_call")
                         && let Some(raw) = self.partial_args.get(idx)
                         && !raw.trim().is_empty()
                         && serde_json::from_str::<Value>(raw).is_err()
@@ -1413,6 +1428,13 @@ impl GeminiStreamState {
                 .map(|(_, step)| Value::Object(step.clone()))
                 .collect()
         };
+
+        // Same drop for calls that arrive whole in the final payload with
+        // string arguments that never parsed (no `partial_args` entry).
+        steps.retain(|step| {
+            !(step.get("type").and_then(Value::as_str) == Some("function_call")
+                && matches!(step.get("arguments"), Some(Value::String(text)) if !text.trim().is_empty() && serde_json::from_str::<Value>(text).is_err()))
+        });
 
         let tool_calls = extract_tool_calls(&steps);
         for call in &tool_calls {
@@ -1590,7 +1612,15 @@ fn extract_tool_calls(steps: &[Value]) -> Vec<ToolCall> {
     steps
         .iter()
         .filter(|step| step.get("type").and_then(Value::as_str) == Some("function_call"))
-        .map(|step| {
+        .filter_map(|step| {
+            // Drop a call whose string arguments do not parse instead of
+            // executing it with fabricated `{}` arguments.
+            if let Some(Value::String(text)) = step.get("arguments")
+                && !text.trim().is_empty()
+                && serde_json::from_str::<Value>(text).is_err()
+            {
+                return None;
+            }
             let id = step
                 .get("id")
                 .and_then(Value::as_str)
@@ -1598,12 +1628,12 @@ fn extract_tool_calls(steps: &[Value]) -> Vec<ToolCall> {
                 .unwrap_or_else(|| ulid::Ulid::generate().to_string().to_ascii_lowercase());
             let name = step.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
             let arguments = decode_arguments(step.get("arguments"));
-            ToolCall {
+            Some(ToolCall {
                 id: id.clone(),
                 name,
                 arguments,
                 result_id: Some(id),
-            }
+            })
         })
         .collect()
 }
