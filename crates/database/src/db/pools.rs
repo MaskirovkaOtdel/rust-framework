@@ -299,7 +299,18 @@ impl Pool {
             if let Some(depth) = entry.pending_rollback_to {
                 if depth == 0 {
                     // Roll back in place so closing doesn't destroy a private in-memory SQLite database.
-                    let _ = entry.conn.execute_simple("ROLLBACK").await;
+                    // A failed rollback leaves the connection inside the abandoned transaction, so it
+                    // must not be handed out: the next transaction would compute its depth from fresh
+                    // state and BEGIN on a connection that is already in a transaction.
+                    if entry.conn.execute_simple("ROLLBACK").await.is_err() {
+                        self.close_in_background(entry.conn);
+                        if self.test_pinned {
+                            return Err(DatabaseError::Protocol(
+                                "failed to roll back abandoned transaction on pinned test connection".into(),
+                            ));
+                        }
+                        continue;
+                    }
                 } else {
                     let sql = super::transaction::rollback_savepoint_sql(depth);
                     if entry.conn.execute_simple(&sql).await.is_err() {
@@ -318,7 +329,18 @@ impl Pool {
                 if entry.conn.execute_simple(CHECKOUT_RELEASE).await.is_err() {
                     let _ = entry.conn.execute_simple(CHECKOUT_ROLLBACK).await;
                 }
-                let _ = entry.conn.execute_simple(CHECKOUT_SAVEPOINT).await;
+                // The lease is issued with `base_tx_depth = 1` on the promise that this savepoint
+                // exists. If it couldn't be (re)created, handing the connection out would put every
+                // savepoint number off by one, so discard it like the savepoint-rollback path above.
+                if entry.conn.execute_simple(CHECKOUT_SAVEPOINT).await.is_err() {
+                    self.close_in_background(entry.conn);
+                    if self.test_pinned {
+                        return Err(DatabaseError::Protocol(
+                            "failed to reset checkout savepoint on pinned test connection".into(),
+                        ));
+                    }
+                    continue;
+                }
             }
 
             if !self.test_pinned && entry.idle_since.elapsed(now) > self.ping_idle_after {
@@ -930,6 +952,50 @@ fn random_index(count: usize) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "database-sqlite")]
+    mod sqlite_checkout_reset {
+        use super::*;
+
+        use crate::config::database::SqliteOptions;
+
+        #[tokio::test]
+        async fn a_failed_checkout_rollback_discards_the_connection_instead_of_handing_it_out() {
+            let pool = Pool::new(
+                DriverOptions::Sqlite(SqliteOptions::new()),
+                None,
+                Arc::new(Vec::new()),
+                1,
+                Duration::from_secs(5),
+                None,
+                None,
+                false,
+            );
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+            let mut lease = pool.acquire(deadline).await.unwrap();
+            lease.execute_simple("CREATE TABLE kept (id INTEGER)").await.unwrap();
+            lease.execute_simple("BEGIN").await.unwrap();
+            lease.execute_simple("INSERT INTO kept VALUES (1)").await.unwrap();
+            lease.rollback_root_on_drop();
+            drop(lease);
+
+            // End the abandoned transaction behind the pool's back, so the rollback the pool
+            // queued for the next checkout has nothing to roll back and fails.
+            {
+                let mut state = pool.state();
+                let entry = state.idle.first_mut().unwrap();
+                assert_eq!(entry.pending_rollback_to, Some(0));
+                entry.conn.execute_simple("ROLLBACK").await.unwrap();
+            }
+
+            // The pool must discard that connection and connect afresh rather than hand it
+            // out. A fresh private in-memory database has no `kept` table, so creating it
+            // again only succeeds on the new connection.
+            let mut lease = pool.acquire(deadline).await.unwrap();
+            lease.execute_simple("CREATE TABLE kept (id INTEGER)").await.unwrap();
+        }
+    }
 
     #[test]
     fn moment_elapsed_counts_suspended_time_and_ignores_backward_clock_steps() {
