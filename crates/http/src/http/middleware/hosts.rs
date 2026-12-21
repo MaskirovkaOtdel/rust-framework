@@ -12,9 +12,11 @@ use crate::http::{Request, Response};
 /// request was made to. Without this check, a request with a forged `Host` header could make those
 /// links point at another site.
 ///
-/// By default, `TrustHosts` trusts the host in `APP_URL` and its subdomains. On Laravel Cloud, it
-/// also trusts every host that Laravel Cloud routes to the application, but not a host from
-/// `X-Forwarded-Host`. It checks nothing in the `local` and `testing` environments. It runs as
+/// By default, `TrustHosts` trusts the host in `APP_URL` and its subdomains. On Laravel Cloud,
+/// a host in `X-Forwarded-Host` is checked the same way, because the platform sets that header
+/// for the hosts it routes to the application; when the header is absent or empty, the
+/// request's own host is checked instead, so the check never switches itself off. It checks
+/// nothing in the `local` and `testing` environments. It runs as
 /// global middleware, and you set the trusted hosts with
 /// [`MiddlewareConfig::trust_hosts`](crate::http::MiddlewareConfig::trust_hosts):
 ///
@@ -39,8 +41,9 @@ enum Hosts {
 }
 
 impl TrustHosts {
-    /// Trust the host in `APP_URL` and its subdomains, and on Laravel Cloud every host that
-    /// Laravel Cloud routes to the application. This is the default.
+    /// Trust the host in `APP_URL` and its subdomains. On Laravel Cloud the platform's
+    /// `X-Forwarded-Host` is checked against the same hosts, and a request without that header
+    /// is checked against its own host. This is the default.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -106,19 +109,14 @@ impl TrustHosts {
         )
     }
 
-    fn is_off(&self, config: &Config, headers: &http::HeaderMap) -> bool {
+    fn is_off(&self, config: &Config, _headers: &http::HeaderMap) -> bool {
         if matches!(config.app.env, Environment::Local | Environment::Testing) {
             return true;
         }
 
         match self.hosts {
             Hosts::Any => true,
-            Hosts::Only(_) => false,
-            // Laravel Cloud routes only the environment's own domains here, but the visitor may
-            // still forge X-Forwarded-Host.
-            Hosts::AppUrl => {
-                config.app.laravel_cloud && headers.get("x-forwarded-host").is_none_or(|host| host.is_empty())
-            }
+            Hosts::Only(_) | Hosts::AppUrl => false,
         }
     }
 
@@ -203,6 +201,24 @@ mod tests {
         assert!(!trust.trusts("example.com", "https://app.test"));
         assert!(!trust.trusts("app.test", "https://app.test"));
         assert!(TrustHosts::only(["*"]).trusts("anything.test", "https://app.test"));
+    }
+
+    #[test]
+    fn laravel_cloud_without_a_forwarded_host_still_checks_the_host() {
+        let mut config = Config::default();
+        config.app.laravel_cloud = true;
+        let trust = TrustHosts::new();
+
+        // No X-Forwarded-Host at all, and an empty one, both used to switch the check off.
+        assert!(!trust.is_off(&config, &http::HeaderMap::new()));
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-forwarded-host", "".parse().unwrap());
+        assert!(!trust.is_off(&config, &headers));
+
+        // The request's own host is then checked against APP_URL, as anywhere else.
+        assert!(trust.check_host("example.com", "https://example.com").is_ok());
+        assert!(trust.check_host("api.example.com", "https://example.com").is_ok());
+        assert!(trust.check_host("evil.com", "https://example.com").is_err());
     }
 
     #[test]
