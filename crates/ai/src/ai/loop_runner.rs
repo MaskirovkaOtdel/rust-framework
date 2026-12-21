@@ -284,7 +284,8 @@ async fn execute_loop<A: Agent>(
 
     let response_format = build_response_format::<A::Output>();
 
-    // Execute with failover across resolved targets (only before any stream event is emitted)...
+    // Execute with failover across resolved targets (only before any stream event is emitted,
+    // any tool is executed, or any conversation message is persisted)...
     if active_fake.is_some() || targets.len() <= 1 {
         let target = targets.into_iter().next();
         let outcome = run_single_target(
@@ -322,10 +323,12 @@ async fn execute_loop<A: Agent>(
         return outcome;
     }
 
-    // Multiple failover targets: try each until one succeeds or emits output...
+    // Multiple failover targets: try each until one succeeds, emits output, or makes progress
+    // (tool execution / persisted conversation messages) that a restart would duplicate...
     let mut last_error = None;
     for (idx, target) in targets.iter().enumerate() {
         let emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let progressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let attempt = run_single_target_with_emit_flag(
             &mut pending,
             &invocation_id,
@@ -354,6 +357,7 @@ async fn execute_loop<A: Agent>(
             None,
             stream_tx.as_ref(),
             Some(Arc::clone(&emitted)),
+            Some(Arc::clone(&progressed)),
         )
         .await;
 
@@ -366,8 +370,10 @@ async fn execute_loop<A: Agent>(
             }
             Err(error) => {
                 let already_streamed = emitted.load(std::sync::atomic::Ordering::SeqCst);
+                let already_progressed = progressed.load(std::sync::atomic::Ordering::SeqCst);
                 let next_target = targets.get(idx + 1);
                 if !already_streamed
+                    && !already_progressed
                     && is_failoverable(&error)
                     && let Some(next) = next_target
                 {
@@ -453,6 +459,7 @@ async fn run_single_target<A: Agent>(
         active_fake,
         stream_tx,
         None,
+        None,
     )
     .await
 }
@@ -486,6 +493,7 @@ async fn run_single_target_with_emit_flag<A: Agent>(
     mut active_fake: Option<&mut ActiveFake>,
     stream_tx: Option<&mpsc::Sender<Result<Event<A::Output>>>>,
     emitted_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    progressed_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Response<A::Output>> {
     let prompt_span = tracing::info_span!(
         "ai.prompt",
@@ -550,6 +558,9 @@ async fn run_single_target_with_emit_flag<A: Agent>(
         }
 
         if !approval_results.is_empty() {
+            // Resumed approvals already executed tools (and may persist their results below):
+            // restarting on another target would re-execute them.
+            mark_progressed(&progressed_flag);
             let msg = Message::tool_results(approval_results);
             if let Some(conv_id) = conversation_id {
                 let record = TurnRecord {
@@ -599,6 +610,7 @@ async fn run_single_target_with_emit_flag<A: Agent>(
                         ..TurnRecord::default()
                     };
                     append_conversation_message(conv_id, agent_name, &msg, &record).await?;
+                    mark_progressed(&progressed_flag);
                 }
                 all_messages.push(msg.clone());
                 response_messages.push(msg);
@@ -1022,6 +1034,7 @@ async fn run_single_target_with_emit_flag<A: Agent>(
                 custom_meta: pending.conversation_meta.as_ref(),
             };
             append_conversation_message(conv_id, agent_name, &assistant_msg, &record).await?;
+            mark_progressed(&progressed_flag);
         }
         all_messages.push(assistant_msg.clone());
         response_messages.push(assistant_msg);
@@ -1051,6 +1064,11 @@ async fn run_single_target_with_emit_flag<A: Agent>(
             .await?;
 
             step_tool_results = outcome.results;
+            if !step_tool_results.is_empty() {
+                // A tool has run: its side effects cannot be undone by restarting
+                // the loop on another target, which would execute it again.
+                mark_progressed(&progressed_flag);
+            }
             pending_approvals = outcome.pending_approvals;
             client_tool_pause = outcome.tool_without_execute;
         }
@@ -1178,6 +1196,7 @@ async fn run_single_target_with_emit_flag<A: Agent>(
                         ..TurnRecord::default()
                     };
                     append_conversation_message(conv_id, agent_name, &queued_msg, &record).await?;
+                    mark_progressed(&progressed_flag);
                 }
                 all_messages.push(queued_msg.clone());
                 response_messages.push(queued_msg);
@@ -1267,6 +1286,10 @@ fn mark_emitted(flag: &Option<Arc<std::sync::atomic::AtomicBool>>) {
     if let Some(flag) = flag {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+fn mark_progressed(flag: &Option<Arc<std::sync::atomic::AtomicBool>>) {
+    mark_emitted(flag);
 }
 
 fn resolve_default_max_steps<A: Agent>(tools: &Tools<A>, repair_unknown_tools: bool) -> usize {

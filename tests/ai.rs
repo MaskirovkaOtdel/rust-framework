@@ -1222,6 +1222,106 @@ async fn openai_responses_wire_adapter_and_provider_failover() {
 }
 
 #[tokio::test]
+async fn failover_does_not_rerun_tools_after_first_target_progress() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            let mut ai_cfg = Ai {
+                default: "resilient".into(),
+                ..Default::default()
+            };
+            let openai = OpenAi {
+                api_key: Some("sk-openai-test".into()),
+                base_url: "https://api.openai.test/v1".into(),
+                ..Default::default()
+            };
+            ai_cfg.add_provider("openai", openai);
+            ai_cfg.add_provider(
+                "local",
+                OpenAiCompatible::new("https://local.llm.test/v1").default_model("llama-3.3"),
+            );
+            ai_cfg.add_provider("resilient", ProviderConfig::failover(["openai", "local"]));
+            config.set(ai_cfg);
+        })
+        .create();
+
+    app.scope(async || {
+        // First target: step 0 returns a tool call, step 1 fails with a failoverable 503.
+        // The tool has already run, so failover must surface the 503 instead of restarting
+        // the loop on the second target (which would execute the tool a second time).
+        let tool_step = json!({
+            "id": "resp_d26_1",
+            "model": "gpt-5",
+            "status": "completed",
+            "output": [{
+                "type": "function_call",
+                "id": "fc_d26_1",
+                "call_id": "call_d26_1",
+                "name": "counting_tool",
+                "arguments": "{}"
+            }],
+            "usage": { "input_tokens": 10, "output_tokens": 4 }
+        });
+        let local_json = json!({
+            "id": "chatcmpl-d26",
+            "model": "llama-3.3",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "Fallback answered!" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 3 }
+        });
+
+        let _http_fake = client::fake()
+            .with(
+                "https://api.openai.test/v1/responses",
+                client::sequence().push(client::response().json(&tool_step)).push(
+                    client::response()
+                        .status(503)
+                        .body(r#"{"error":{"message":"service unavailable"}}"#),
+                ),
+            )
+            .with(
+                "https://local.llm.test/v1/chat/completions",
+                client::response().json(&local_json),
+            )
+            .prevent_stray_requests();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_tool = Arc::clone(&calls);
+        let counting = Tool::dynamic(
+            "counting_tool",
+            "Count invocations.",
+            json!({ "type": "object" }),
+            move |_ctx, _args| {
+                let calls = Arc::clone(&calls_for_tool);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolOutput::Text("counted".into()))
+                }
+            },
+        );
+
+        let err = ai::agent("Use the counting tool, then answer.")
+            .tool(counting)
+            .prompt("Count once")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("service unavailable"),
+            "expected the first target's 503 to surface, got: {err}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "tool must run exactly once, not once per failover target"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn laravel_cloud_gateway_routes_anthropic_and_open_responses_and_enforces_rules() {
     use laravel::ai::{Attachment, ProviderOptions, ReplayBlock};
 
