@@ -50,7 +50,19 @@ jobs:
           cache-on-failure: true
 
       - name: Check with --no-default-features
-        run: cargo check --no-default-features --all-targets
+        run: cargo check --workspace --no-default-features --all-targets
+
+      # Every internal crate is published and built on its own by crates.io
+      # and docs.rs, where workspace feature unification can't mask a missing
+      # feature propagation. Check the crates with non-trivial feature graphs
+      # standalone, at no-default-features plus one single driver each (the
+      # search crate's entry mirrors its docs.rs metadata in crates/search/Cargo.toml).
+      - name: Check standalone crates with a single driver feature
+        run: |
+          cargo check -p laravel-rust-search --no-default-features --features database-sqlite --all-targets
+          cargo check -p laravel-rust-database --no-default-features --features database-sqlite --all-targets
+          cargo check -p laravel-rust-http --no-default-features --features database-sqlite --all-targets
+          cargo check -p laravel-rust-queue --no-default-features --features database-sqlite --all-targets
 
   unit-and-doctests:
     name: Unit & doctests
