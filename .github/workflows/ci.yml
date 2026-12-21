@@ -52,6 +52,31 @@ jobs:
       - name: Check with --no-default-features
         run: cargo check --no-default-features --all-targets
 
+  platform-check:
+    name: Platform check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      # Compile-only on purpose: the service-backed suites stay on Ubuntu,
+      # but every cfg(windows) / cfg(not(unix)) branch in the workspace is
+      # type-checked here, and the lib/bins unit tests run natively.
+      - name: Check workspace on ${{ matrix.os }}
+        run: cargo check --workspace --all-features --all-targets
+
+      - name: Unit tests on ${{ matrix.os }}
+        run: cargo test --workspace --all-features --lib --bins
+
   unit-and-doctests:
     name: Unit & doctests
     runs-on: ubuntu-latest
