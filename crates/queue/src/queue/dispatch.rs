@@ -157,12 +157,20 @@ async fn push_one(
     let (delay, claim) = debounce::claim(&mut payload, delay).await?;
     match manager.fakes.record(&payload, connection, queue, delay) {
         RecordOutcome::Recorded => return Ok(true),
-        RecordOutcome::Suppressed => return Ok(false),
+        RecordOutcome::Suppressed => {
+            // The job was never pushed, so its claim must not supersede an earlier dispatch.
+            if let Some(claim) = claim {
+                claim.release().await;
+            }
+            return Ok(false);
+        }
         RecordOutcome::NotFaked => {}
     }
 
     let pushed = manager.push(connection, queue, &mut payload, delay).await;
-    if pushed.is_err()
+    // Release the claim on any outcome where the job wasn't pushed - an error, or `Ok(false)`
+    // when another dispatch holds the unique lock - so an earlier waiting dispatch still runs.
+    if !matches!(pushed, Ok(true))
         && let Some(claim) = claim
     {
         claim.release().await;

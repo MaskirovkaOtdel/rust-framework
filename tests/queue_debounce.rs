@@ -187,6 +187,83 @@ async fn fakes_record_the_debounced_delay() {
 }
 
 #[derive(Queueable)]
+struct Refresh {
+    product: u32,
+    revision: String,
+}
+
+// Written by hand rather than with `#[job]`: the attribute refuses a job that is
+// both unique and debounced, and that combination is what these tests exercise.
+impl Refresh {
+    pub fn dispatch(self) -> queue::PendingDispatch<Self> {
+        queue::dispatch(self)
+    }
+}
+
+impl laravel::queue::Job for Refresh {
+    const NAME: &'static str = concat!(module_path!(), "::", "Refresh");
+
+    fn options() -> laravel::queue::JobOptions {
+        laravel::queue::JobOptions::new()
+            .unique_for(1.hours())
+            .debounce_for(30.seconds())
+    }
+
+    fn unique_id(&self) -> String {
+        self.product.to_string()
+    }
+
+    fn debounce_id(&self) -> String {
+        self.product.to_string()
+    }
+
+    async fn handle(self, _attempt: &Attempt) -> laravel::Result<()> {
+        let records: Inject<Records> =
+            <Inject<Records> as laravel::container::__Injectable>::resolve(Self::NAME).await?;
+        records.push(format!("refreshed {} at {}", self.product, self.revision));
+        Ok(())
+    }
+}
+
+laravel::__inventory::submit! {
+    laravel::queue::__Registration::new::<Refresh>()
+}
+
+#[tokio::test]
+async fn a_fake_suppressed_dispatch_releases_its_debounce_claim() {
+    let app = Application::configure().replace_env(Env::default()).create();
+
+    app.scope(async || {
+        let _queue = queue::fake();
+        let first = Refresh {
+            product: 1,
+            revision: "first".into(),
+        }
+        .dispatch()
+        .await?
+        .expect("the first dispatch is recorded");
+        let key = "laravel:debounce:queue::queue_debounce::Refresh:1";
+        assert_eq!(laravel::cache::get::<queue::JobId>(key).await?, Some(first));
+
+        let second = Refresh {
+            product: 1,
+            revision: "second".into(),
+        }
+        .dispatch()
+        .await?;
+        assert_eq!(second, None, "the fake suppresses the duplicate unique dispatch");
+        assert_eq!(
+            laravel::cache::get::<queue::JobId>(key).await?,
+            None,
+            "a suppressed dispatch leaves no debounce claim behind to supersede the first"
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[derive(Queueable)]
 struct Resync(u32);
 
 #[job(debounce_for = 10.seconds(), max_wait = 10.minutes())]
@@ -363,6 +440,86 @@ mod database {
                 "queue::queue_debounce::Reindex succeeded",
                 "queue::queue_debounce::RebuildSitemap debounced",
             ]
+        );
+        assert!(available_at(&app).await.is_empty());
+    }
+
+    #[derive(Queueable)]
+    struct RefreshIndex {
+        product: u32,
+        revision: String,
+    }
+
+    // Written by hand rather than with `#[job]`, for the same reason as `Refresh`
+    // above: the attribute refuses a job that is both unique and debounced.
+    impl RefreshIndex {
+        pub fn dispatch(self) -> queue::PendingDispatch<Self> {
+            queue::dispatch(self)
+        }
+    }
+
+    impl laravel::queue::Job for RefreshIndex {
+        const NAME: &'static str = concat!(module_path!(), "::", "RefreshIndex");
+
+        fn options() -> laravel::queue::JobOptions {
+            laravel::queue::JobOptions::new()
+                .unique_for(1.hours())
+                .debounce_for(30.seconds())
+        }
+
+        fn unique_id(&self) -> String {
+            self.product.to_string()
+        }
+
+        fn debounce_id(&self) -> String {
+            self.product.to_string()
+        }
+
+        async fn handle(self, _attempt: &Attempt) -> laravel::Result<()> {
+            let records: Inject<Records> =
+                <Inject<Records> as laravel::container::__Injectable>::resolve(Self::NAME).await?;
+            records.push(format!("refreshed {} at {}", self.product, self.revision));
+            Ok(())
+        }
+    }
+
+    laravel::__inventory::submit! {
+        laravel::queue::__Registration::new::<RefreshIndex>()
+    }
+
+    #[tokio::test]
+    async fn a_unique_suppressed_debounced_dispatch_does_not_lose_the_waiting_one() {
+        let directory = crate::support::TempDir::new("queue-debounce-unique");
+        let app = application(&directory).await;
+
+        let (first, second) = app
+            .scope(async || {
+                let first = RefreshIndex {
+                    product: 1,
+                    revision: "first".into(),
+                }
+                .dispatch()
+                .await?;
+                let second = RefreshIndex {
+                    product: 1,
+                    revision: "second".into(),
+                }
+                .dispatch()
+                .await?;
+                Ok::<_, laravel::Error>((first, second))
+            })
+            .await
+            .unwrap();
+        assert!(first.is_some());
+        assert_eq!(second, None, "the second dispatch is unique-suppressed");
+        assert_eq!(available_at(&app).await, [30], "only the first dispatch was queued");
+
+        app.travel(30.seconds());
+        work(&app).await.assert_successful();
+        assert_eq!(
+            records(&app).await,
+            ["refreshed 1 at first"],
+            "the waiting dispatch still runs exactly once"
         );
         assert!(available_at(&app).await.is_empty());
     }
