@@ -189,9 +189,38 @@ fn whole(value: &str, unit: &str, seconds: u64) -> Result<Duration, String> {
 #[doc(hidden)]
 #[must_use]
 pub fn __split(list: &str, separator: &str) -> Vec<String> {
+    // An empty separator would split at every character boundary (`str::split("")`), so the
+    // whole trimmed list is the one item instead. The macro rejects an empty separator at
+    // compile time; this guards the generated default path and any direct callers.
+    if separator.is_empty() {
+        let list = list.trim();
+        return if list.is_empty() {
+            Vec::new()
+        } else {
+            vec![list.to_owned()]
+        };
+    }
+
     list.split(separator)
         .map(str::trim)
         .filter(|item| !item.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::__split;
+
+    #[test]
+    fn an_empty_separator_keeps_the_whole_list_as_one_item() {
+        assert_eq!(__split("a,b", ""), ["a,b"]);
+        assert_eq!(__split("  a,b  ", ""), ["a,b"]);
+        assert!(__split("   ", "").is_empty());
+    }
+
+    #[test]
+    fn a_separator_still_splits_and_trims() {
+        assert_eq!(__split("a, b,,c", ","), ["a", "b", "c"]);
+    }
 }

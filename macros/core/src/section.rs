@@ -311,7 +311,11 @@ fn parse_env(input: ParseStream) -> syn::Result<(Source, Option<Expr>)> {
                 "default" if default.is_some() => return Err(twice(&option)),
                 "separator" => {
                     input.parse::<Token![=]>()?;
-                    Format::List(input.parse()?).set(&mut format, &option)?;
+                    let separator: LitStr = input.parse()?;
+                    if separator.value().is_empty() {
+                        return Err(syn::Error::new(separator.span(), "a separator can't be empty"));
+                    }
+                    Format::List(separator).set(&mut format, &option)?;
                 }
                 "with" => {
                     input.parse::<Token![=]>()?;
@@ -535,6 +539,10 @@ mod tests {
             (
                 "struct Config { #[env(\"A\", separator = \",\", separator = \";\")] keys: Vec<String> }",
                 "`separator` is given twice",
+            ),
+            (
+                "struct Config { #[env(\"A\", separator = \"\")] keys: Vec<String> }",
+                "a separator can't be empty",
             ),
             (
                 "struct Config { #[env(\"A\", default = 1, default = 2)] key: u8 }",
