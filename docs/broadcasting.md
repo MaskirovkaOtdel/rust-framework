@@ -42,7 +42,7 @@ To broadcast events to a browser on your machine, you need a running Reverb serv
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.1", features = ["database-postgres", "redis", "sqs", "reverb"] }
+laravel-rust = { version = "0.4", features = ["database-postgres", "redis", "sqs", "reverb"] }
 ```
 
 Next, switch `BROADCAST_CONNECTION` to `reverb` and choose credentials in your `.env` file. The local Reverb server reads the same `REVERB_APP_ID`, `REVERB_APP_KEY`, and `REVERB_APP_SECRET` variables as the `reverb` broadcast connection, so values like these work for local development without extra setup:

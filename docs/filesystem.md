@@ -118,7 +118,7 @@ To store files in Amazon S3 or any S3-compatible object store, enable Laravel's 
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.1", features = ["s3"] }
+laravel-rust = { version = "0.4", features = ["s3"] }
 ```
 
 Next, set the `AWS_*` variables in your `.env` file. If you omit the access key and secret, the disk falls back to the AWS SDK's default credential chain, such as an EC2 or ECS IAM role:

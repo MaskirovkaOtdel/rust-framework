@@ -47,7 +47,7 @@ Because Cargo unifies enabled features across the dependency graph, keeping defa
 ```toml
 # Cargo.toml
 [dependencies]
-laravel-rust = { version = "0.1", default-features = false, features = ["database"] }
+laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
 ```
 
 <a name="service-providers"></a>
@@ -699,7 +699,7 @@ If your tests need a Laravel feature your package does not enable in `[dependenc
 ```toml
 # Cargo.toml
 [dev-dependencies]
-laravel-rust = { version = "0.1", default-features = false, features = ["minijinja"] }
+laravel-rust = { version = "0.4", default-features = false, features = ["minijinja"] }
 ```
 
 Unlike an application, a package does not have a `src/app.rs` or `src/testing.rs`. Instead, define `configure` and `create` helpers in `tests/package.rs` that build a minimal test application with `for_testing(env!("CARGO_MANIFEST_DIR"))` and register your service provider, then pass `create` to `#[laravel::test(app = create)]`:

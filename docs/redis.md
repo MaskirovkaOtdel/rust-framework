@@ -22,7 +22,7 @@ Redis support is enabled through the `redis` Cargo feature, which is off by defa
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.1", features = ["redis"] }
+laravel-rust = { version = "0.4", features = ["redis"] }
 ```
 
 Without the feature, the `laravel::redis` module is not compiled. Enabling it also allows the [cache](cache.md#the-redis-store), [sessions](session.md#redis-sessions), and [queues](queues.md#redis) to store their data in Redis.

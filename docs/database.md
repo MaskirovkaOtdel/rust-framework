@@ -59,7 +59,7 @@ Each database driver is enabled via a Cargo feature on `laravel-rust` so your ap
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.1", features = ["database-postgres", "database-sqlite"] }
+laravel-rust = { version = "0.4", features = ["database-postgres", "database-sqlite"] }
 ```
 
 | Feature | Databases |

@@ -75,7 +75,7 @@ Search is an optional Cargo feature. Enable `search` on `laravel-rust` in your a
 
 ```toml
 [dependencies]
-laravel-rust = { version = "1", features = ["database-postgres", "search"] }
+laravel-rust = { version = "0.4", features = ["database-postgres", "search"] }
 ```
 
 Laravel reads your search settings from environment variables. The defaults work for most applications:

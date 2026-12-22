@@ -3,7 +3,7 @@
 //! Enable the `ai` feature in `Cargo.toml` to use `laravel::ai`:
 //!
 //! ```toml
-//! laravel-rust = { version = "0.2", features = ["ai"] }
+//! laravel-rust = { version = "0.4", features = ["ai"] }
 //! ```
 //!
 //! Run a one-off prompt with [`prompt`] or [`agent`], or define a reusable [`Agent`] with

@@ -111,7 +111,7 @@ To store sessions in Redis, add Laravel's `redis` Cargo feature to `laravel-rust
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.1", features = ["database-postgres", "redis"] }
+laravel-rust = { version = "0.4", features = ["database-postgres", "redis"] }
 ```
 
 Then select the `redis` driver in your `.env` file:

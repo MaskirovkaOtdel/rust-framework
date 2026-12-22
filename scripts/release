@@ -69,6 +69,23 @@ def set_version(version):
         text,
     )
     manifest.write_text(text)
+    set_example_versions(version)
+
+
+def set_example_versions(version):
+    """Keep the copy-paste `laravel-rust` dependency examples on the version being released.
+
+    The guides and the rustdoc name the framework at its current minor (`0.4` for 0.4.x), and a
+    stale string either fails to resolve or silently pins an old release, so a version bump
+    rewrites them together with the manifest instead of leaving them to drift again.
+    """
+    major, minor = version.split(".")[:2]
+    example = major if major != "0" else f"0.{minor}"
+    paths = list((ROOT / "docs").glob("*.md")) + list((ROOT / "src").rglob("*.rs"))
+    for path in paths:
+        text = path.read_text()
+        text, _ = re.subn(r'(laravel-rust = \{ version = ")[^"]*"', rf"\g<1>{example}\"", text)
+        path.write_text(text)
 
 
 def publish_order(version):

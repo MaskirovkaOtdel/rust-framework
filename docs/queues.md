@@ -196,7 +196,7 @@ queue.failed = FailedJobs::Discard;
 To store queued jobs in Redis, enable Laravel's `redis` feature in `Cargo.toml`, configure a [Redis connection](redis.md), and set `QUEUE_CONNECTION=redis`:
 
 ```toml
-laravel-rust = { version = "0.1", features = ["database-postgres", "redis"] }
+laravel-rust = { version = "0.4", features = ["database-postgres", "redis"] }
 ```
 
 Store queued jobs in a separate Redis database from your [cache](cache.md), since flushing the cache clears every key in that database. By default, the `default` Redis connection uses database 0 and the `cache` connection uses database 1. If your `REDIS_URL` specifies a database number, both connections share it, so you should configure a dedicated Redis connection for queues. Because Laravel does not prefix queue keys, separate applications should use their own Redis servers.
@@ -220,7 +220,7 @@ queue.add_connection("redis", RedisQueue::from_env(env).block_for(5.seconds()));
 To use [Amazon SQS](https://aws.amazon.com/sqs/) for your queues, enable Laravel's `sqs` feature in `Cargo.toml` and set `QUEUE_CONNECTION=sqs`:
 
 ```toml
-laravel-rust = { version = "0.1", features = ["database-postgres", "sqs"] }
+laravel-rust = { version = "0.4", features = ["database-postgres", "sqs"] }
 ```
 
 You can configure the `sqs` connection using these environment variables:

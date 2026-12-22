@@ -124,7 +124,7 @@ AI support is an optional Cargo feature so applications that do not use it pay z
 
 ```toml
 [dependencies]
-laravel-rust = { version = "1", features = ["ai"] }
+laravel-rust = { version = "0.4", features = ["ai"] }
 ```
 
 Laravel reads provider settings from your `.env` file. Set `AI_PROVIDER` to choose the default text provider (`laravel-cloud`, `anthropic`, `openai`, `gemini`, `xai`, `ollama`, or a custom name you register in configuration). You may also choose separate default providers for embeddings (`AI_EMBEDDINGS_PROVIDER`), classification (`AI_CLASSIFICATION_PROVIDER`), image generation (`AI_IMAGES_PROVIDER`), audio generation (`AI_AUDIO_PROVIDER`), and transcription (`AI_TRANSCRIPTION_PROVIDER`):

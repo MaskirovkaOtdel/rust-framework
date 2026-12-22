@@ -105,7 +105,7 @@ A Resend template supplies the body, so the first message has no `view`, `html`,
 To send through Amazon SES, enable Laravel's `ses` feature in your `Cargo.toml`:
 
 ```toml
-laravel-rust = { version = "0.1", features = ["ses"] }
+laravel-rust = { version = "0.4", features = ["ses"] }
 ```
 
 The `ses` mailer reads `AWS_DEFAULT_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN`. Without them, it uses the AWS SDK's defaults, like a server's IAM role. `SES_CONFIGURATION_SET` sends every email with that configuration set:
