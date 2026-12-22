@@ -140,6 +140,12 @@ impl Channel {
         }
     }
 
+    /// Whether a channel with this name replays its latest event to new subscribers, as
+    /// [`Channel::new`] decides: the `cache`, `private-cache-` and `presence-cache-` names.
+    pub(super) fn replays(name: &str) -> bool {
+        name.starts_with("private-cache-") || name.starts_with("presence-cache-") || name.starts_with("cache")
+    }
+
     pub(super) fn kind_of(name: &str) -> Kind {
         if name.starts_with("private") {
             Kind::Private

@@ -90,8 +90,8 @@ impl App {
     }
 
     /// Runs `f` on the channel named `name`, which it creates if it doesn't exist, and returns
-    /// the channel.
-    fn enter(&self, name: &str, f: impl FnOnce(&mut Channel)) -> SharedChannel {
+    /// the channel and what `f` returned.
+    fn enter<R>(&self, name: &str, f: impl FnOnce(&mut Channel) -> R) -> (SharedChannel, R) {
         let mut shard = self.channels.lock(name);
         let channel = match shard.get(name) {
             Some(channel) => Arc::clone(channel),
@@ -104,10 +104,10 @@ impl App {
         // Lock the channel before the shard lets go of it, so it can't be forgotten first...
         let mut locked = lock(&channel);
         drop(shard);
-        f(&mut locked);
+        let result = f(&mut locked);
         drop(locked);
 
-        channel
+        (channel, result)
     }
 
     /// Runs `f` on the channel named `name`, if it has subscribers.
@@ -165,12 +165,26 @@ impl App {
         let remembered = !event.starts_with("pusher_internal:");
         for name in channels {
             let frame = frame::event(event, data, name);
-            let Some(recipients) = self.with(name, |channel| {
-                if remembered {
+            // A cache channel exists to replay its latest event to whoever subscribes next,
+            // so an event published while nobody is subscribed still has to land somewhere:
+            // create (or keep) the channel and remember the event on it, instead of dropping
+            // it because `with` finds no subscribers. The channel is forgotten as usual once
+            // a later subscriber has joined and left it empty.
+            let recipients = if remembered && Channel::replays(name) {
+                let (_, recipients) = self.enter(name, |channel| {
                     channel.remember(&frame);
-                }
-                channel.broadcast(&frame, except)
-            }) else {
+                    channel.broadcast(&frame, except)
+                });
+                Some(recipients)
+            } else {
+                self.with(name, |channel| {
+                    if remembered {
+                        channel.remember(&frame);
+                    }
+                    channel.broadcast(&frame, except)
+                })
+            };
+            let Some(recipients) = recipients else {
                 continue;
             };
 
@@ -312,7 +326,7 @@ impl Session {
         let member = (kind == Kind::Presence).then(|| frame::member_added(&name, &data));
         let subscriber = Subscriber::new(self.outbox.clone(), data);
         let user_id = subscriber.user_id().cloned();
-        let channel = self.app.enter(&name, |channel| {
+        let (channel, ()) = self.app.enter(&name, |channel| {
             let joins = channel.subscribe(self.id.clone(), subscriber);
             self.outbox
                 .send(frame::subscription_succeeded(&name, &channel.subscription_data()));

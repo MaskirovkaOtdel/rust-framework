@@ -352,6 +352,22 @@ async fn cache_channels_replay_their_latest_event() {
 }
 
 #[tokio::test]
+async fn cache_channels_replay_events_published_before_anyone_subscribed() {
+    let server = Server::start(|_| {}).await;
+
+    server
+        .publish(json!({ "name": "PriceChanged", "channel": "cache-prices", "data": "{\"price\":10}" }))
+        .await;
+
+    let mut late = server.browser().await;
+    late.subscribe("cache-prices", None).await;
+    assert_eq!(
+        late.receive().await,
+        json!({ "event": "PriceChanged", "channel": "cache-prices", "data": { "price": 10 } })
+    );
+}
+
+#[tokio::test]
 async fn refuses_unknown_keys_and_connections_over_the_limit() {
     let server = Server::start(|app| app.max_connections = Some(1)).await;
 
