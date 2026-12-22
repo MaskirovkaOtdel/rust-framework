@@ -236,7 +236,10 @@ mod sealed {
         }
 
         fn from_json(json: &Json) -> Option<Self> {
-            Some(*json != Json::Bool(false))
+            match json {
+                Json::Bool(value) => Some(*value),
+                _ => None,
+            }
         }
 
         fn decode(json: Json) -> serde_json::Result<Self> {
@@ -1232,4 +1235,27 @@ async fn all_for<S: HasFeatures>(scope: Option<&S>) -> Result<serde_json::Map<St
     let externals = check::externals(&[check::key_of(scope)]).await?;
 
     check::values(registered(scope), externals).await
+}
+
+#[cfg(test)]
+mod d20_tests {
+    use super::sealed::Sealed;
+    use serde_json::json;
+
+    #[test]
+    fn bool_from_json_rejects_non_booleans() {
+        assert_eq!(bool::from_json(&json!(true)), Some(true));
+        assert_eq!(bool::from_json(&json!(false)), Some(false));
+        for bad in [
+            json!(0),
+            json!(1),
+            json!("false"),
+            json!("true"),
+            json!(null),
+            json!([]),
+            json!({}),
+        ] {
+            assert_eq!(bool::from_json(&bad), None, "{bad} must not decode as a bool flag");
+        }
+    }
 }
