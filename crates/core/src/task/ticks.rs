@@ -192,15 +192,7 @@ impl Tick {
     }
 
     fn wait(&self) -> Duration {
-        let jitter = u64::try_from(self.jitter.as_millis()).unwrap_or(u64::MAX);
-        if jitter == 0 {
-            return self.interval;
-        }
-
-        let offset = getrandom::u64().unwrap_or_default() % (2 * jitter + 1);
-        self.interval
-            .saturating_add(Duration::from_millis(offset))
-            .saturating_sub(self.jitter)
+        jittered_wait(self.interval, self.jitter, getrandom::u64().unwrap_or_default())
     }
 
     async fn run(&self, app: &Arc<App>) -> Result<()> {
@@ -382,4 +374,60 @@ pub async fn run_named(app: &Arc<App>, name: &str) -> Option<Result<()>> {
     let tick = ticks.named(name)?;
 
     Some(tick.run(app).await)
+}
+
+/// A wait of `interval` varied by a random offset in `0..=2*jitter`, centred on the interval.
+///
+/// The offset is computed in nanoseconds from `sample`: whole milliseconds here used to drop
+/// any sub-millisecond jitter entirely (500us validated, then acted as no jitter at all) and
+/// truncated the sub-millisecond part of larger jitters (1500us acted as 1ms).
+fn jittered_wait(interval: Duration, jitter: Duration, sample: u64) -> Duration {
+    if jitter.is_zero() {
+        return interval;
+    }
+
+    let span = jitter.as_nanos().saturating_mul(2).saturating_add(1);
+    let offset = Duration::from_nanos(u64::try_from(u128::from(sample) % span).unwrap_or(u64::MAX));
+
+    interval.saturating_add(offset).saturating_sub(jitter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sub_millisecond_jitter_actually_varies_the_wait() {
+        let interval = Duration::from_millis(2);
+        let jitter = Duration::from_micros(500);
+
+        let shortest = jittered_wait(interval, jitter, 0);
+        let longest = jittered_wait(interval, jitter, 1_000_000);
+
+        assert_eq!(shortest, Duration::from_micros(1500));
+        assert_eq!(longest, Duration::from_micros(2500));
+        assert_ne!(shortest, interval);
+        assert_ne!(longest, interval);
+    }
+
+    #[test]
+    fn the_sub_millisecond_part_of_a_larger_jitter_is_kept() {
+        let interval = Duration::from_millis(10);
+        let jitter = Duration::from_micros(1500);
+
+        // The largest offset is the full 3000us span, not the truncated 2ms whole-ms span.
+        assert_eq!(
+            jittered_wait(interval, jitter, 3_000_000),
+            Duration::from_micros(11_500)
+        );
+        assert_eq!(jittered_wait(interval, jitter, 0), Duration::from_micros(8500));
+    }
+
+    #[test]
+    fn no_jitter_waits_the_interval() {
+        assert_eq!(
+            jittered_wait(Duration::from_millis(5), Duration::ZERO, 42),
+            Duration::from_millis(5)
+        );
+    }
 }
