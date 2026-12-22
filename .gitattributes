@@ -1,0 +1,12 @@
+# Normalise line endings in the repository, whatever a contributor's local
+# git configuration says: text files are stored and checked out with LF.
+* text=auto eol=lf
+
+# The extensionless executables must never gain a CRLF: a carriage return in
+# the shebang line (`#!/usr/bin/env bash\r`) makes the script unexecutable.
+scripts/* text eol=lf
+
+# Binary assets are never text, whatever their content looks like.
+*.png binary
+*.jpg binary
+*.ico binary
