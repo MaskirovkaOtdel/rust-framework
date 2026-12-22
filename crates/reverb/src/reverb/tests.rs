@@ -298,6 +298,42 @@ async fn presence_channels_track_members_across_their_tabs() {
 }
 
 #[tokio::test]
+async fn resubscribing_with_a_new_identity_removes_the_old_member() {
+    let server = Server::start(|_| {}).await;
+    let mut taylor = server.browser().await;
+    let mut jess = server.browser().await;
+    taylor
+        .subscribe(
+            "presence-chat",
+            Some(json!({ "user_id": 1, "user_info": { "name": "Taylor" } })),
+        )
+        .await;
+    jess.subscribe("presence-chat", Some(json!({ "user_id": 2 }))).await;
+    taylor.receive().await;
+
+    // The same socket subscribes again, now as someone else...
+    let here = taylor
+        .subscribe(
+            "presence-chat",
+            Some(json!({ "user_id": 3, "user_info": { "name": "Renamed" } })),
+        )
+        .await;
+    assert_eq!(here["data"]["presence"]["ids"], json!([2, 3]));
+
+    // ...and Jess hears that member 1 left before she hears that member 3 arrived, so her
+    // roster doesn't keep member 1 as a ghost.
+    let removed = jess.receive().await;
+    assert_eq!(removed["event"], "pusher_internal:member_removed");
+    assert_eq!(removed["data"], json!({ "user_id": 1 }));
+    let added = jess.receive().await;
+    assert_eq!(added["event"], "pusher_internal:member_added");
+    assert_eq!(
+        added["data"],
+        json!({ "user_id": 3, "user_info": { "name": "Renamed" } })
+    );
+}
+
+#[tokio::test]
 async fn whispers_reach_other_members_with_the_senders_user_id() {
     let server = Server::start(|_| {}).await;
     let mut taylor = server.browser().await;

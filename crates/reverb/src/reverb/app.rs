@@ -313,13 +313,20 @@ impl Session {
         let subscriber = Subscriber::new(self.outbox.clone(), data);
         let user_id = subscriber.user_id().cloned();
         let channel = self.app.enter(&name, |channel| {
-            let joins = channel.subscribe(self.id.clone(), subscriber);
+            let outcome = channel.subscribe(self.id.clone(), subscriber);
             self.outbox
                 .send(frame::subscription_succeeded(&name, &channel.subscription_data()));
             if let Some(replay) = channel.replay(&name) {
                 self.outbox.send(replay);
             }
-            if joins && let Some(member) = &member {
+            // A re-subscribe under a new identity leaves the old member behind: tell the
+            // other members it departed, or their rosters keep it as a ghost.
+            if let Some(departed) = &outcome.departed {
+                channel.broadcast(&frame::member_removed(&name, departed), Some(self.id.as_str()));
+            }
+            if outcome.joins
+                && let Some(member) = &member
+            {
                 channel.broadcast(member, Some(self.id.as_str()));
             }
         });

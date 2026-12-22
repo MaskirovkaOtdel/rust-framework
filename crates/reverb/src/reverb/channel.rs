@@ -107,6 +107,15 @@ pub(super) fn user_key(id: &Value) -> String {
     }
 }
 
+/// What a [`Channel::subscribe`] changed about a presence channel's membership, which the
+/// caller broadcasts: a member joined (or rejoined with new `user_info`), and the member
+/// whose identity the socket gave up has departed.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Subscribed {
+    pub(super) joins: bool,
+    pub(super) departed: Option<Value>,
+}
+
 #[derive(Debug)]
 pub(super) struct Channel {
     pub(super) kind: Kind,
@@ -154,10 +163,25 @@ impl Channel {
         self.subscribers.is_empty()
     }
 
-    /// Adds `socket`'s subscription, replacing one it already has. Returns whether the
-    /// subscriber joins a presence channel as a new member, which the other members are told.
-    pub(super) fn subscribe(&mut self, socket: SocketId, subscriber: Subscriber) -> bool {
-        self.unsubscribe(&socket);
+    /// Adds `socket`'s subscription, replacing one it already has, and reports what the other
+    /// members have to be told about the change.
+    pub(super) fn subscribe(&mut self, socket: SocketId, subscriber: Subscriber) -> Subscribed {
+        // A re-subscription replaces the socket's old identity wholesale. If the old
+        // identity was a presence member's last connection, that member has left, even
+        // though the socket itself stays - the caller broadcasts the departure, or every
+        // other client keeps a ghost member. A same-member re-subscribe whose `user_info`
+        // changed counts as joining again, so peers refresh the info they hold.
+        let previous = self.subscribers.get(&socket);
+        let previous_user = previous.and_then(|old| old.user.clone());
+        let previous_info = previous.and_then(|old| old.data.get("user_info").cloned());
+        let departed = match self.unsubscribe(&socket) {
+            Some(Some(user_id)) if previous_user != subscriber.user => Some(user_id),
+            _ => None,
+        };
+        let info_changed = self.kind == Kind::Presence
+            && previous_user.is_some()
+            && previous_user == subscriber.user
+            && previous_info != subscriber.data.get("user_info").cloned();
         let joins = self.kind == Kind::Presence
             && match &subscriber.user {
                 Some(user) => {
@@ -172,7 +196,10 @@ impl Channel {
             };
         self.subscribers.insert(socket, subscriber);
 
-        joins
+        Subscribed {
+            joins: joins || info_changed,
+            departed,
+        }
     }
 
     /// Removes `socket`'s subscription. Returns the subscriber's user ID when it was a presence
@@ -382,7 +409,9 @@ mod tests {
             panic!("expected an object");
         };
 
-        channel.subscribe(SocketId(socket.into()), Subscriber::new(Outbox::new().0, data))
+        channel
+            .subscribe(SocketId(socket.into()), Subscriber::new(Outbox::new().0, data))
+            .joins
     }
 
     fn subscription_data(channel: &Channel) -> Value {
@@ -456,6 +485,71 @@ mod tests {
         assert_eq!(channel.unsubscribe(&SocketId("3.3".into())), Some(Some(json!("7"))));
         assert_eq!(channel.unsubscribe(&SocketId("3.3".into())), None);
         assert_eq!(channel.user_ids(), [json!(9)]);
+    }
+
+    #[test]
+    fn resubscribing_as_another_user_reports_the_old_member_departed() {
+        let mut channel = Channel::new("presence-team.1");
+        subscribe(&mut channel, "1.1", json!({ "user_id": 7 }));
+        subscribe(&mut channel, "2.2", json!({ "user_id": 9 }));
+
+        let outcome = channel.subscribe(
+            SocketId("1.1".into()),
+            Subscriber::new(Outbox::new().0, {
+                let Value::Object(data) = json!({ "user_id": 42 }) else {
+                    panic!("expected an object");
+                };
+                data
+            }),
+        );
+        assert_eq!(
+            outcome,
+            Subscribed {
+                joins: true,
+                departed: Some(json!(7)),
+            }
+        );
+        assert_eq!(channel.user_ids(), [json!(9), json!(42)]);
+
+        // The same member re-subscribing from another of their connections departs nobody...
+        subscribe(&mut channel, "3.3", json!({ "user_id": "9" }));
+        let outcome = channel.subscribe(
+            SocketId("2.2".into()),
+            Subscriber::new(Outbox::new().0, {
+                let Value::Object(data) = json!({ "user_id": 9 }) else {
+                    panic!("expected an object");
+                };
+                data
+            }),
+        );
+        assert_eq!(outcome.departed, None);
+    }
+
+    #[test]
+    fn resubscribing_with_new_user_info_counts_as_joining_again() {
+        let mut channel = Channel::new("presence-team.1");
+        subscribe(
+            &mut channel,
+            "1.1",
+            json!({ "user_id": 7, "user_info": { "name": "Taylor" } }),
+        );
+
+        let outcome = channel.subscribe(
+            SocketId("1.1".into()),
+            Subscriber::new(Outbox::new().0, {
+                let Value::Object(data) = json!({ "user_id": 7, "user_info": { "name": "T." } }) else {
+                    panic!("expected an object");
+                };
+                data
+            }),
+        );
+        assert_eq!(
+            outcome,
+            Subscribed {
+                joins: true,
+                departed: None,
+            }
+        );
     }
 
     #[test]
