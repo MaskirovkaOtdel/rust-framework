@@ -693,12 +693,35 @@ mod query {
             })
     }
 
+    /// Fail when a row's ordered value is one a cursor can't carry. Encoding it anyway would
+    /// write JSON null for it, which decodes as "no cursor" and silently serves the first page
+    /// again, so the caller would loop over page one forever with no error anywhere.
+    pub(super) fn check_encodable(key: &str, value: &crate::db::Value<'static>) -> crate::Result<()> {
+        let kind = match value {
+            crate::db::Value::Json(_) => Some("a JSON value"),
+            crate::db::Value::Vector(_) => Some("a vector value"),
+            crate::db::Value::Real(Some(value)) if !value.is_finite() => Some("a non-finite number"),
+            crate::db::Value::Double(Some(value)) if !value.is_finite() => Some("a non-finite number"),
+            _ => None,
+        };
+        let Some(kind) = kind else {
+            return Ok(());
+        };
+
+        Err(crate::error::fail(format!(
+            "`cursor_paginate` can't order by `{key}`, which holds {kind}; a cursor can't carry it, so order by another column"
+        )))
+    }
+
     /// The cursor at `row`, pointing at the rows after it, or before it.
     pub(super) fn cursor_at(row: &Row, orders: &[Ordered], points_to_next: bool) -> crate::Result<Cursor> {
         let values = orders
             .iter()
             .map(|order| Ok((order.key.clone(), read(row, order)?)))
-            .collect::<crate::Result<_>>()?;
+            .collect::<crate::Result<Vec<_>>>()?;
+        for (key, value) in &values {
+            check_encodable(key, value)?;
+        }
 
         Ok(Cursor { values, points_to_next })
     }
@@ -740,6 +763,28 @@ mod tests {
             })
         );
         assert_eq!(Cursor::decode(&encoded), Some(cursor));
+    }
+
+    #[test]
+    fn values_a_cursor_cant_carry_are_rejected_instead_of_restarting_at_page_one() {
+        for value in [
+            Value::json(serde_json::json!({ "a": 1 })),
+            Value::Vector(Some(vec![1.0, 2.0].into())),
+            Value::Double(Some(f64::NAN)),
+            Value::Double(Some(f64::INFINITY)),
+            Value::Real(Some(f32::NEG_INFINITY)),
+        ] {
+            let error = query::check_encodable("id", &value.into_owned()).unwrap_err();
+            assert!(error.to_string().contains("can't order by `id`"), "{error}");
+        }
+
+        for value in [
+            Value::Binary(Some(vec![1, 2].into())),
+            Value::Double(Some(1.5)),
+            Value::BigInteger(Some(42)),
+        ] {
+            assert!(query::check_encodable("id", &value.into_owned()).is_ok());
+        }
     }
 
     #[test]
