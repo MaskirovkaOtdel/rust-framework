@@ -145,6 +145,19 @@ impl DatabaseStore {
         self.holding(id, lease)?.use_write_connection().exists().await
     }
 
+    /// Whether `lease` still holds the run, checked so a takeover can't slip between the
+    /// check and the writes it guards: the run's row is read with a lock for update inside
+    /// the caller's transaction, so a claim that would take the lease over waits until the
+    /// transaction commits, and by then the writes are already saved. A plain [`holds`]
+    /// read leaves that gap - a stale advance whose lease expired mid-write could save
+    /// over the new advance's journal and attributes. On SQLite the clause is left out,
+    /// and the transaction itself serializes the writers.
+    ///
+    /// [`holds`]: Self::holds
+    async fn fence(&self, id: &str, lease: &Lease) -> Result<bool> {
+        self.holding(id, lease)?.lock_for_update().exists().await
+    }
+
     fn steps(&self) -> Result<Builder> {
         Ok(self.connection()?.table(self.steps_table.as_str()))
     }
@@ -422,30 +435,34 @@ impl Store for DatabaseStore {
 
     async fn record(&self, id: RunId, lease: &Lease, entry: Entry) -> Result<bool> {
         let key = id.to_string();
-        if !self.holds(&key, lease).await? {
-            return Ok(false);
-        }
+        self.connection()?
+            .transaction(async |_| {
+                if !self.fence(&key, lease).await? {
+                    return Ok(false);
+                }
 
-        self.steps()?
-            .upsert(
-                values! {
-                    run_id: key.as_str(),
-                    kind: entry.kind.as_str(),
-                    name: entry.name,
-                    status: entry.status.as_str(),
-                    tries: i64::from(entry.tries),
-                    output: entry.output,
-                    error: entry.error,
-                    wake_at: entry.wake_at,
-                    started_at: entry.started_at,
-                    finished_at: entry.finished_at,
-                },
-                ["run_id", "kind", "name"],
-                ["status", "tries", "output", "error", "wake_at", "finished_at"],
-            )
-            .await?;
+                self.steps()?
+                    .upsert(
+                        values! {
+                            run_id: key.as_str(),
+                            kind: entry.kind.as_str(),
+                            name: entry.name,
+                            status: entry.status.as_str(),
+                            tries: i64::from(entry.tries),
+                            output: entry.output,
+                            error: entry.error,
+                            wake_at: entry.wake_at,
+                            started_at: entry.started_at,
+                            finished_at: entry.finished_at,
+                        },
+                        ["run_id", "kind", "name"],
+                        ["status", "tries", "output", "error", "wake_at", "finished_at"],
+                    )
+                    .await?;
 
-        Ok(true)
+                Ok(true)
+            })
+            .await
     }
 
     async fn wait(&self, id: RunId, lease: &Lease, token: &str, number: u32) -> Result<Waited> {
@@ -475,14 +492,18 @@ impl Store for DatabaseStore {
 
     async fn stop_waiting(&self, id: RunId, lease: &Lease, token: &str) -> Result<bool> {
         let key = id.to_string();
-        if !self.holds(&key, lease).await? {
-            return Ok(false);
-        }
-        self.wait_row(token, &key)?
-            .update(values! { number: None::<i64>, resumed_at: None::<Timestamp> })
-            .await?;
+        self.connection()?
+            .transaction(async |_| {
+                if !self.fence(&key, lease).await? {
+                    return Ok(false);
+                }
+                self.wait_row(token, &key)?
+                    .update(values! { number: None::<i64>, resumed_at: None::<Timestamp> })
+                    .await?;
 
-        Ok(true)
+                Ok(true)
+            })
+            .await
     }
 
     async fn resume(&self, token: &str, value: String) -> Result<Delivery> {
@@ -543,17 +564,24 @@ impl Store for DatabaseStore {
 
     async fn set_attributes(&self, id: RunId, lease: &Lease, attributes: BTreeMap<String, String>) -> Result<bool> {
         let key = id.to_string();
-        if !self.holds(&key, lease).await? {
-            return Ok(false);
-        }
-        self.attributes()?
-            .filter(col("run_id").eq(key.as_str()))
-            .delete()
-            .await?;
+        // The delete and the rewrite are one fenced transaction: a stale advance whose
+        // lease was taken over between the old check and the delete used to erase the new
+        // advance's attributes wholesale before writing its own over them.
+        self.connection()?
+            .transaction(async |_| {
+                if !self.fence(&key, lease).await? {
+                    return Ok(false);
+                }
+                self.attributes()?
+                    .filter(col("run_id").eq(key.as_str()))
+                    .delete()
+                    .await?;
 
-        self.write_attributes(&key, &attributes).await?;
+                self.write_attributes(&key, &attributes).await?;
 
-        Ok(true)
+                Ok(true)
+            })
+            .await
     }
 
     async fn renew(&self, id: RunId, lease: &Lease, duration: Duration) -> Result<bool> {
