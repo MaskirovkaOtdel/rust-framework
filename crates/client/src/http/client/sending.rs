@@ -5,6 +5,7 @@ use bytes::BytesMut;
 use http::StatusCode;
 use tracing::Instrument as _;
 
+use super::TooLargeResponse;
 use super::body::Outgoing;
 use super::error::{display_url, span_url};
 use super::fake::{Answer, Fakes, Recording};
@@ -21,6 +22,7 @@ pub(super) struct Prepared {
     pub(super) body: Outgoing,
     pub(super) timeout: Duration,
     pub(super) total_timeout: Duration,
+    pub(super) max_response_size: u64,
     pub(super) streaming: bool,
     pub(super) ensure_successful: bool,
     pub(super) redact_url: bool,
@@ -193,6 +195,15 @@ impl Prepared {
             Ok(response) if self.streaming && self.rejects(&response) => Ok(diagnostic(response).await),
             outcome => outcome,
         };
+        // A faked response arrives already buffered, so its size limit is applied here, where
+        // the network path applies it while reading...
+        let outcome = match outcome {
+            Ok(mut response) => {
+                response.body_limit = self.max_response_size;
+                Ok(response)
+            }
+            outcome => outcome,
+        };
         if let Some((recording, sent)) = sent {
             recording.record(sent, outcome.as_ref().ok().map(StreamedResponse::so_far));
         }
@@ -232,29 +243,78 @@ impl Prepared {
             .headers(head.headers.clone());
         let builder = self.body.apply(head, builder).await?;
 
+        let started = Instant::now();
+        let response = within(limit, url, self.redact_url, builder.send()).await?;
+        let (status, headers, url) = (response.status(), response.headers().clone(), response.url().clone());
         // A stream's body is handed over unread, and its timeout limits each wait for more...
-        within(limit, url, self.redact_url, async {
-            let response = builder.send().await?;
-            let (status, headers, url) = (response.status(), response.headers().clone(), response.url().clone());
-            let body = if self.streaming {
-                Body::Network(response, timeout, tracing::Span::none())
+        let body = if self.streaming {
+            // No size check here: the body is handed over unread, and only buffering it (in
+            // `into_response`) is capped, so `chunks()` stays the uncapped escape hatch...
+            Body::Network(response, timeout, tracing::Span::none())
+        } else {
+            // The buffered read shares the attempt's timeout budget with the send above, as it
+            // did when both ran inside one `within`...
+            let left = if limit.is_zero() {
+                None
             } else {
-                Body::Read(response.bytes().await?)
+                Some(limit.saturating_sub(started.elapsed()).max(Duration::from_nanos(1)))
             };
+            Body::Read(read_body(response, self.max_response_size, left, &url, self.redact_url).await?)
+        };
 
-            Ok(StreamedResponse {
-                status,
-                headers,
-                url,
-                redact_url: self.redact_url,
-                body,
-            })
+        Ok(StreamedResponse {
+            status,
+            headers,
+            url,
+            redact_url: self.redact_url,
+            body,
+            body_limit: self.max_response_size,
         })
-        .await
     }
 
     fn rejects(&self, response: &StreamedResponse) -> bool {
         self.ensure_successful && !response.successful()
+    }
+}
+
+/// Read a whole response body into memory, stopping with [`Error::TooLarge`] as soon as it
+/// grows past `max` bytes (a `max` of zero means no limit), rather than after it has all
+/// arrived. `left` is the time the read may still take before it counts as timed out.
+async fn read_body(
+    mut response: reqwest::Response,
+    max: u64,
+    left: Option<Duration>,
+    url: &url::Url,
+    redact_url: bool,
+) -> Result<bytes::Bytes, Error> {
+    let too_large = || Error::TooLarge(TooLargeResponse::new(url, redact_url, max));
+    if max > 0 && response.content_length().is_some_and(|length| length > max) {
+        return Err(too_large());
+    }
+
+    let read = async {
+        let mut body = BytesMut::new();
+        loop {
+            let chunk = response
+                .chunk()
+                .await
+                .map_err(|error| Error::Connection(super::ConnectionError::new(url, redact_url, error)))?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            if max > 0 && body.len() as u64 + chunk.len() as u64 > max {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body.freeze())
+    };
+
+    match left {
+        None => read.await,
+        Some(left) => tokio::time::timeout(left, read)
+            .await
+            .map_err(|_| Error::Connection(super::ConnectionError::timed_out(url, redact_url)))?,
     }
 }
 

@@ -48,6 +48,10 @@ pub enum Error {
     /// The response's body isn't JSON of the expected type.
     #[error(transparent)]
     Decode(DecodeError),
+    /// The response's body is larger than the request's
+    /// [response size limit](super::PendingRequest::max_response_size).
+    #[error(transparent)]
+    TooLarge(TooLargeResponse),
     /// The request couldn't be sent. Its URL, a header, or its body is invalid, the client's
     /// [transport](super::Client::configure_transport) can't be built, or requests are
     /// [faked](super::fake) and no fake answers this one.
@@ -77,6 +81,42 @@ impl Error {
             .is_some_and(|response| is_permanent_status(response.status().as_u16()))
     }
 }
+
+/// A response whose body is larger than the request's response size limit.
+///
+/// The body is dropped rather than kept in memory, so this error holds only the URL the
+/// response came from and the limit it broke.
+#[derive(Debug, Clone)]
+pub struct TooLargeResponse {
+    url: String,
+    limit: u64,
+}
+
+impl TooLargeResponse {
+    pub(super) fn new(url: &Url, redact_url: bool, limit: u64) -> Self {
+        Self {
+            url: display_url(url, redact_url),
+            limit,
+        }
+    }
+
+    /// The response size limit the body broke, in bytes.
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+}
+
+impl fmt::Display for TooLargeResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the response from {} is larger than the {}-byte response size limit",
+            self.url, self.limit
+        )
+    }
+}
+
+impl StdError for TooLargeResponse {}
 
 /// Whether an HTTP status refuses a request for good, so sending the request again can't help.
 ///
@@ -193,6 +233,7 @@ fn summary(error: &(dyn StdError + 'static)) -> Option<crate::foundation::teleme
         Error::Status(response) => Summary::status(response.status().as_u16()),
         Error::Connection(connection) => Summary::new(connection.kind, connection.kind),
         Error::Decode(_) => Summary::new("decode", "HTTP response decode failed"),
+        Error::TooLarge(_) => Summary::new("too_large", "HTTP response body too large"),
         Error::Invalid(invalid) if invalid.is_stray() => Summary::new("stray", "no fake answers the HTTP request"),
         Error::Invalid(_) => Summary::new("invalid", "the HTTP request is invalid"),
     };

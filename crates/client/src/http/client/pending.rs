@@ -50,6 +50,7 @@ pub struct PendingRequest {
     pub(super) attachments: Vec<FilePart>,
     pub(super) timeout: Option<Duration>,
     pub(super) total_timeout: Duration,
+    pub(super) max_response_size: Option<u64>,
     pub(super) retry: Option<Retry>,
     pub(super) retry_when: Option<RetryWhen>,
     pub(super) ensure_successful: bool,
@@ -477,6 +478,30 @@ impl PendingRequest {
     /// ```
     pub fn total_timeout(mut self, timeout: impl Into<ZonedDateTimeArithmetic>) -> Self {
         self.total_timeout = exact_duration(timeout);
+        self
+    }
+
+    /// Buffer at most this many bytes of the response's body, such as `1_048_576` for 1 MiB.
+    ///
+    /// A response whose body grows past the limit fails with [`Error::TooLarge`] as soon as the
+    /// limit is passed, instead of being read into memory whole - a server can't exhaust the
+    /// process's memory with an endless body. The limit replaces the
+    /// [client's](Client::max_response_size), which is 100 MiB by default. Zero means no limit.
+    ///
+    /// The limit applies wherever the body is buffered for you: sending the request, and
+    /// [`StreamedResponse::into_response`]. Reading a streamed body with
+    /// [`StreamedResponse::chunks`] is the escape hatch for responses that may legitimately be
+    /// larger, because you handle each chunk yourself.
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// laravel::http::client::get("https://example.com/avatar")
+    ///     .max_response_size(1_048_576)
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn max_response_size(mut self, bytes: u64) -> Self {
+        self.max_response_size = Some(bytes);
         self
     }
 

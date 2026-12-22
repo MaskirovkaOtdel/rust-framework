@@ -1648,3 +1648,61 @@ async fn redact_url_omits_path_from_errors_and_debug_output() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn response_bodies_are_capped_by_the_response_size_limit() {
+    let url = serve(axum::Router::new().route(
+        "/large",
+        get(|| async { axum::body::Body::from(vec![b'x'; 1024 * 1024]) }),
+    ))
+    .await;
+    let app = application();
+    app.scope(async || {
+        // Under the default 100 MiB limit the body arrives whole...
+        let response = client::get(format!("{url}/large")).await.unwrap();
+        assert_eq!(response.bytes().len(), 1024 * 1024);
+
+        // A smaller per-request limit fails the buffered read instead of buffering it all...
+        let error = client::get(format!("{url}/large"))
+            .max_response_size(1024)
+            .await
+            .unwrap_err();
+        let Error::TooLarge(too_large) = &error else {
+            panic!("expected a too-large error, got {error:?}");
+        };
+        assert_eq!(too_large.limit(), 1024);
+        assert!(error.to_string().contains("1024-byte response size limit"), "{error}");
+
+        // The client's own limit applies to requests that don't set one...
+        let error = Client::new()
+            .max_response_size(2048)
+            .get(format!("{url}/large"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::TooLarge(_)), "{error:?}");
+
+        // A streamed body read into a response is capped too...
+        let streamed = client::get(format!("{url}/large"))
+            .max_response_size(1024)
+            .stream()
+            .await
+            .unwrap();
+        let error = streamed.into_response().await.unwrap_err();
+        assert!(matches!(error, Error::TooLarge(_)), "{error:?}");
+
+        // ...but reading it chunk by chunk is the uncapped escape hatch.
+        let total: usize = client::get(format!("{url}/large"))
+            .max_response_size(1024)
+            .stream()
+            .await
+            .unwrap()
+            .chunks()
+            .map(|chunk| chunk.unwrap().len())
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .sum();
+        assert_eq!(total, 1024 * 1024);
+    })
+    .await;
+}

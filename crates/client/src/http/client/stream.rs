@@ -10,7 +10,7 @@ use tracing::Instrument;
 use url::Url;
 
 use super::error::display_url;
-use super::{ConnectionError, Error, Response};
+use super::{ConnectionError, Error, Response, TooLargeResponse};
 
 /// A response whose body you read as it arrives, from
 /// [`PendingRequest::stream`](super::PendingRequest::stream).
@@ -45,6 +45,10 @@ pub struct StreamedResponse {
     pub(super) url: Url,
     pub(super) redact_url: bool,
     pub(super) body: Body,
+    /// The most body bytes [`into_response`](Self::into_response) will buffer, from the
+    /// request's [response size limit](super::PendingRequest::max_response_size). Zero means
+    /// no limit. Reading with [`chunks`](Self::chunks) is the unbounded escape hatch.
+    pub(super) body_limit: u64,
 }
 
 pub(super) enum Body {
@@ -179,13 +183,27 @@ impl StreamedResponse {
     /// # Errors
     ///
     /// Fails when the connection breaks before the body ends, or when no more of the body arrives
-    /// in time.
+    /// in time. Also fails with [`Error::TooLarge`] when the body grows past the request's
+    /// [response size limit](super::PendingRequest::max_response_size); read the body with
+    /// [`chunks`](Self::chunks) instead when a response may legitimately be larger.
     pub async fn into_response(self) -> Result<Response, Error> {
+        let too_large = || Error::TooLarge(TooLargeResponse::new(&self.url, self.redact_url, self.body_limit));
         let body = match self.body {
-            Body::Read(body) => body,
+            Body::Read(body) => {
+                if self.body_limit > 0 && body.len() as u64 > self.body_limit {
+                    return Err(too_large());
+                }
+                body
+            }
             Body::Network(mut response, idle, span) => {
+                if self.body_limit > 0 && response.content_length().is_some_and(|length| length > self.body_limit) {
+                    return Err(too_large());
+                }
                 let mut body = BytesMut::new();
                 while let Some(chunk) = next_chunk(&mut response, idle, &span, &self.url, self.redact_url).await? {
+                    if self.body_limit > 0 && body.len() as u64 + chunk.len() as u64 > self.body_limit {
+                        return Err(too_large());
+                    }
                     body.extend_from_slice(&chunk);
                 }
                 body.freeze()
@@ -226,6 +244,7 @@ impl From<Response> for StreamedResponse {
             url: response.url,
             redact_url: response.redact_url,
             body: Body::Read(response.body),
+            body_limit: 0,
         }
     }
 }

@@ -34,6 +34,7 @@ pub(super) type ConfigureTransport = Arc<dyn Fn(reqwest::ClientBuilder) -> reqwe
 /// | --- | --- |
 /// | [`timeout`](Self::timeout) | 30 seconds |
 /// | [`connect_timeout`](Self::connect_timeout) | 10 seconds |
+/// | [`max_response_size`](Self::max_response_size) | 100 MiB |
 /// | [`user_agent`](Self::user_agent) | `Laravel-Rust/` and the framework's version |
 ///
 /// Laravel registers a client with these defaults. To change them, register your own client as an
@@ -63,6 +64,7 @@ pub(super) type ConfigureTransport = Arc<dyn Fn(reqwest::ClientBuilder) -> reqwe
 pub struct Client {
     timeout: Duration,
     connect_timeout: Duration,
+    max_response_size: u64,
     user_agent: Result<HeaderValue, InvalidRequest>,
     before_sending: Vec<BeforeSending>,
     pub(super) after_response: Vec<AfterResponse>,
@@ -70,12 +72,16 @@ pub struct Client {
     transport: Arc<OnceLock<Result<reqwest::Client, InvalidRequest>>>,
 }
 
+/// The most body bytes a request buffers by default: 100 MiB.
+const DEFAULT_MAX_RESPONSE_SIZE: u64 = 100 * 1024 * 1024;
+
 impl Client {
     /// A client with the default settings.
     pub fn new() -> Self {
         Self {
             timeout: Duration::from_secs(30),
             connect_timeout: Duration::from_secs(10),
+            max_response_size: DEFAULT_MAX_RESPONSE_SIZE,
             user_agent: Ok(HeaderValue::from_static(concat!(
                 "Laravel-Rust/",
                 env!("CARGO_PKG_VERSION")
@@ -178,6 +184,16 @@ impl Client {
     #[must_use]
     pub fn timeout(mut self, timeout: impl Into<ZonedDateTimeArithmetic>) -> Self {
         self.timeout = exact_duration(timeout);
+        self
+    }
+
+    /// Buffer at most this many bytes of a response's body, as
+    /// [`PendingRequest::max_response_size`] describes.
+    ///
+    /// A request's own limit replaces this one. Zero means no limit.
+    #[must_use]
+    pub fn max_response_size(mut self, bytes: u64) -> Self {
+        self.max_response_size = bytes;
         self
     }
 
@@ -302,6 +318,7 @@ impl Client {
             body,
             timeout: pending.timeout.unwrap_or(self.timeout),
             total_timeout: pending.total_timeout,
+            max_response_size: pending.max_response_size.unwrap_or(self.max_response_size),
             streaming,
             ensure_successful: pending.ensure_successful,
             redact_url: pending.redact_url,
@@ -364,6 +381,7 @@ impl fmt::Debug for Client {
         f.debug_struct("Client")
             .field("timeout", &self.timeout)
             .field("connect_timeout", &self.connect_timeout)
+            .field("max_response_size", &self.max_response_size)
             .field("user_agent", &self.user_agent)
             .field("before_sending", &self.before_sending.len())
             .field("after_response", &self.after_response.len())

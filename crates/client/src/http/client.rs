@@ -52,7 +52,7 @@ use http::Method;
 pub use self::attachment::Attachment;
 #[doc(hidden)]
 pub use self::error::is_permanent_status;
-pub use self::error::{ConnectionError, DecodeError, Error, InvalidRequest};
+pub use self::error::{ConnectionError, DecodeError, Error, InvalidRequest, TooLargeResponse};
 #[doc(hidden)]
 pub use self::fake::Fakes;
 pub use self::fake::{FakeHandler, FakeResponse, HttpFake, Sequence, failed_connection, fake, response, sequence};

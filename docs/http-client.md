@@ -10,6 +10,7 @@
     - [Base URLs and reusable requests](#base-urls-and-reusable-requests)
     - [URL parameters](#url-parameters)
     - [Timeouts](#timeouts)
+    - [Response size limit](#response-size-limit)
     - [Retries](#retries)
     - [Error handling](#error-handling)
 - [Concurrent requests](#concurrent-requests)
@@ -364,6 +365,19 @@ client::get("https://example.com").timeout(3.seconds()).await?;
 ```
 
 A timed-out request returns `Error::Connection` where `error.is_timeout()` is `true`. To change defaults application-wide, [configure the client](#configuring-the-client).
+
+<a name="response-size-limit"></a>
+### Response size limit
+
+Buffering a response reads its whole body into memory, so the client caps how much it will buffer: 100 MiB by default. A response that grows past the cap fails with `Error::TooLarge` as soon as the cap is passed, rather than after the body has fully arrived. Set a different cap per request or on the client with `max_response_size` (in bytes; `0` means no limit):
+
+```rust
+use laravel::http::client;
+
+client::get("https://example.com/avatar").max_response_size(1_048_576).await?;
+```
+
+The cap applies wherever the client buffers the body for you, including `StreamedResponse::into_response`. Reading a streamed response with `chunks()` is not capped, so use streaming for responses that may legitimately be larger.
 
 <a name="retries"></a>
 ### Retries
