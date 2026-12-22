@@ -612,6 +612,7 @@ async fn transport_overrides_keep_request_options_and_the_selected_clients_hooks
         let http = client::fake().with("*", client::sequence().push(503).push("one\ntwo\n"));
         let response = template
             .patch("/users/{user}")
+            .header("Idempotency-Key", "transport-overrides")
             .form([("name", "Taylor")])
             .stream()
             .await
@@ -1645,6 +1646,70 @@ async fn redact_url_omits_path_from_errors_and_debug_output() {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("https://hooks.example.com/fail/public-path"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn retries_skip_permanent_statuses_and_non_idempotent_requests_by_default() {
+    let app = application();
+    app.scope(async || {
+        // A permanent 404 is answered once, however many attempts were allowed...
+        let http = client::fake().with("*", 404);
+        let error = client::get("https://example.com/missing")
+            .retry(3, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.response().map(|response| response.status()),
+            Some(StatusCode::NOT_FOUND)
+        );
+        http.assert_sent_count(1);
+
+        // A POST that fails with a retryable 503 is not resent: the first attempt may
+        // already have taken effect...
+        let http = client::fake().with("*", client::sequence().push(503).push("delivered"));
+        let error = client::post("https://example.com/webhooks")
+            .retry(3, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.response().map(|response| response.status()),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        http.assert_sent_count(1);
+
+        // ...unless an idempotency key makes resending it safe.
+        let http = client::fake().with("*", client::sequence().push(503).push("delivered"));
+        let response = client::post("https://example.com/webhooks")
+            .header("Idempotency-Key", "order-42-shipped")
+            .retry(3, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(response.text(), "delivered");
+        http.assert_sent_count(2);
+
+        // An idempotent PUT is resent without one...
+        let http = client::fake().with("*", client::sequence().push(503).push("stored"));
+        let response = client::put("https://example.com/photos/1")
+            .retry(3, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(response.text(), "stored");
+        http.assert_sent_count(2);
+
+        // ...and a retry_when predicate replaces both defaults, for better or worse.
+        let http = client::fake().with("*", 404);
+        let error = client::get("https://example.com/missing")
+            .retry(3, Duration::ZERO)
+            .retry_when(|_, _| true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.response().map(|response| response.status()),
+            Some(StatusCode::NOT_FOUND)
+        );
+        http.assert_sent_count(3);
     })
     .await;
 }

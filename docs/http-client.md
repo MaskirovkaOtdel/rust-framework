@@ -377,6 +377,7 @@ use serde_json::json;
 
 client::post("https://example.com/webhooks")
     .json(json!({ "event": "order.shipped" }))
+    .header("Idempotency-Key", "order-42-shipped")
     .retry(3, 100.milliseconds())
     .await?;
 
@@ -386,6 +387,8 @@ client::get("https://example.com")
 ```
 
 If every attempt fails, the client returns the final attempt's error.
+
+Two failures are not retried by default. A permanent status (a `4xx` other than `408`, `409`, and `429`) will get the same answer again, so the client returns it at once. And a non-idempotent request, such as a `POST` without an `Idempotency-Key` header, is not resent: its first attempt may already have taken effect even though the response was lost, and resending could duplicate the side effect. The `retry_when` predicate below replaces both defaults when you set one.
 
 When a `429` or `503` response includes a `Retry-After` header (either seconds or an HTTP date), Laravel waits at least that long before retrying, provided the wait fits within the request's [timeout](#timeouts) or `total_timeout`. If the requested delay exceeds the remaining budget, the client stops retrying immediately and returns the error so you can handle it or re-queue the work.
 
@@ -417,7 +420,7 @@ client::get("https://example.com")
 ```
 
 > [!WARNING]
-> Retrying resends the same HTTP request. Only retry idempotent operations or requests protected by an idempotency key.
+> Retrying resends the same HTTP request. The client only resends idempotent operations or requests protected by an idempotency key by default, but a `retry_when` predicate overrides that protection - keep the same rule in your own predicate.
 
 <a name="error-handling"></a>
 ### Error handling

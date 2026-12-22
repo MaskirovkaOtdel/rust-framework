@@ -116,6 +116,7 @@ async fn retries_send_attached_files_again() {
     app.scope(async || {
         let received: Value = client::post(format!("{url}/flaky"))
             .attach("data", Attachment::from_path(directory.join("data.csv")))
+            .header("Idempotency-Key", "upload-retry")
             .retry(2, 0.seconds())
             .await
             .unwrap()

@@ -511,6 +511,13 @@ impl PendingRequest {
     /// Make up to `times` attempts, waiting `backoff` between them, while the request fails to
     /// connect or gets a status outside `2xx`.
     ///
+    /// Two failures aren't retried by default: a permanent status (a `4xx` other than `408`,
+    /// `409`, and `429`), which the server will answer the same way again, and a failure of a
+    /// non-idempotent request such as a `POST`, whose first attempt may already have taken
+    /// effect even though its response was lost. Give a non-idempotent request an
+    /// `Idempotency-Key` header to make it safe to resend, or decide for yourself with
+    /// [`retry_when`](Self::retry_when), which replaces both defaults.
+    ///
     /// When every attempt fails, sending returns the last attempt's [`Error`], as though the
     /// request called [`ensure_successful`](Self::ensure_successful). A `times` of zero makes one
     /// attempt. The request never retries when it's invalid, or when a fake
@@ -545,6 +552,9 @@ impl PendingRequest {
     /// Retry only when the callback returns `true`.
     ///
     /// The callback receives the failed attempt's error and the attempt's number, starting at 1.
+    /// Setting one replaces the defaults that [`retry`](Self::retry) applies without one - not
+    /// retrying permanent statuses or non-idempotent requests - so check
+    /// [`Error::is_permanent`] yourself if you still want that protection.
     ///
     /// ```no_run
     /// use laravel::http::client::{self, Error};

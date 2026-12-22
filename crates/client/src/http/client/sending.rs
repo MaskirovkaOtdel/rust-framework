@@ -15,6 +15,10 @@ use super::{Client, Error, InvalidRequest, Request, Response};
 
 const ERROR_BODY_LIMIT: usize = 8 * 1024;
 
+/// The header that tells a server a request is safe to process more than once, which makes a
+/// non-idempotent request safe to retry.
+const IDEMPOTENCY_KEY: http::HeaderName = http::HeaderName::from_static("idempotency-key");
+
 /// A request with its client's defaults applied, ready to send as many times as its retries allow.
 pub(super) struct Prepared {
     pub(super) head: Request,
@@ -82,7 +86,7 @@ impl Prepared {
         let retry = self.retry?;
         let retryable = matches!(error, Error::Connection(_) | Error::Status(_))
             && attempt < retry.times
-            && self.retry_when.as_ref().is_none_or(|when| when(error, attempt));
+            && self.worth_retrying(error, attempt);
         if !retryable {
             return None;
         }
@@ -98,6 +102,20 @@ impl Prepared {
         };
 
         fits.then_some(wait)
+    }
+
+    /// Whether a failed attempt is worth attempting again.
+    ///
+    /// A [`retry_when`](super::PendingRequest::retry_when) callback replaces these defaults
+    /// entirely. Without one, two failures are never retried: a permanent status, which the
+    /// server will answer the same way again, and a failure of a non-idempotent request,
+    /// whose first attempt may already have taken effect - resending it could duplicate the
+    /// side effect. An `Idempotency-Key` header makes a non-idempotent request safe to resend.
+    fn worth_retrying(&self, error: &Error, attempt: u32) -> bool {
+        if let Some(when) = &self.retry_when {
+            return when(error, attempt);
+        }
+        !error.is_permanent() && (self.head.method.is_idempotent() || self.head.headers.contains_key(IDEMPOTENCY_KEY))
     }
 
     /// Send one attempt in a span of its own, which sends its own `traceparent`, and say whether a
