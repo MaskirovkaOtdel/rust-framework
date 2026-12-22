@@ -10,7 +10,7 @@ use super::error::{display_url, span_url};
 use super::fake::{Answer, Fakes, Recording};
 use super::retry::{Retry, RetryWhen, retry_after};
 use super::service::ConfigureTransport;
-use super::stream::{Body, StreamedResponse, within};
+use super::stream::{Body, StreamedResponse, chunk_timeout, within};
 use super::{Client, Error, InvalidRequest, Request, Response};
 
 const ERROR_BODY_LIMIT: usize = 8 * 1024;
@@ -39,7 +39,9 @@ impl Prepared {
         let mut attempt = 1;
         loop {
             let limit = self.attempt_timeout(deadline);
-            let (outcome, faked) = self.attempt(client, limit, fakes.active().as_deref(), attempt).await;
+            let (outcome, faked) = self
+                .attempt(client, limit, deadline, fakes.active().as_deref(), attempt)
+                .await;
             let Some(wait) = outcome
                 .as_ref()
                 .err()
@@ -106,6 +108,7 @@ impl Prepared {
         &self,
         client: &Client,
         limit: Duration,
+        deadline: Option<Instant>,
         fake: Option<&Recording>,
         attempt: u32,
     ) -> (Result<StreamedResponse, Error>, bool) {
@@ -139,7 +142,7 @@ impl Prepared {
         crate::foundation::telemetry::propagate(&span, &mut head.headers);
 
         let (mut outcome, faked) = self
-            .send_once(client, &head, limit, fake)
+            .send_once(client, &head, limit, deadline, fake)
             .instrument(span.clone())
             .await;
         let status = match &outcome {
@@ -171,11 +174,12 @@ impl Prepared {
         client: &Client,
         head: &Request,
         limit: Duration,
+        deadline: Option<Instant>,
         fake: Option<&Recording>,
     ) -> (Result<StreamedResponse, Error>, bool) {
         let started = Instant::now();
         let (outcome, faked, sent) = match fake {
-            None => (self.dispatch(client, head, limit).await, false, None),
+            None => (self.dispatch(client, head, limit, deadline).await, false, None),
             Some(recording) => {
                 let sent = match self.body.snapshot(head.clone()).await {
                     Ok(sent) => sent,
@@ -183,7 +187,7 @@ impl Prepared {
                 };
                 let (outcome, faked) = match recording.answer(&sent, self.redact_url) {
                     Answer::Faked(outcome) => (outcome.map(StreamedResponse::from), true),
-                    Answer::Allowed => (self.dispatch(client, head, limit).await, false),
+                    Answer::Allowed => (self.dispatch(client, head, limit, deadline).await, false),
                     Answer::Stray(error) => return (Err(error), true),
                 };
                 (outcome, faked, Some((recording, sent)))
@@ -221,7 +225,13 @@ impl Prepared {
     }
 
     /// Send the request over the network, waiting up to `limit` for the response, or for a streamed one to begin.
-    async fn dispatch(&self, client: &Client, head: &Request, limit: Duration) -> Result<StreamedResponse, Error> {
+    async fn dispatch(
+        &self,
+        client: &Client,
+        head: &Request,
+        limit: Duration,
+        deadline: Option<Instant>,
+    ) -> Result<StreamedResponse, Error> {
         let (url, timeout) = (&head.url, self.timeout);
         let transport = client
             .transport(self)
@@ -237,7 +247,7 @@ impl Prepared {
             let response = builder.send().await?;
             let (status, headers, url) = (response.status(), response.headers().clone(), response.url().clone());
             let body = if self.streaming {
-                Body::Network(response, timeout, tracing::Span::none())
+                Body::Network(response, timeout, deadline, tracing::Span::none())
             } else {
                 Body::Read(response.bytes().await?)
             };
@@ -265,10 +275,12 @@ async fn diagnostic(mut response: StreamedResponse) -> StreamedResponse {
             body.truncate(ERROR_BODY_LIMIT);
             Body::Read(body)
         }
-        Body::Network(mut network, idle, _span) => {
+        Body::Network(mut network, idle, deadline, _span) => {
             let mut body = BytesMut::new();
-            // A diagnostic body mustn't hide a known status, or grow without a bound...
-            let _ = within(idle, &response.url, response.redact_url, async {
+            // A diagnostic body mustn't hide a known status, or grow without a bound, or run
+            // past the request's overall deadline one idle period at a time...
+            let bound = chunk_timeout(idle, deadline, Instant::now());
+            let _ = within(bound, &response.url, response.redact_url, async {
                 while body.len() < ERROR_BODY_LIMIT {
                     let Some(chunk) = network.chunk().await? else {
                         break;

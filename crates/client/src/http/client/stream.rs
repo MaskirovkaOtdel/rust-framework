@@ -1,6 +1,6 @@
 use std::fmt;
 use std::future::{self, Future};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::stream::{self, Stream, StreamExt};
@@ -51,12 +51,12 @@ pub(super) enum Body {
     Read(Bytes),
     /// The response, its idle timeout, and the request's span, which each read of the body
     /// enters so the span ends when the body does.
-    Network(reqwest::Response, Duration, tracing::Span),
+    Network(reqwest::Response, Duration, Option<Instant>, tracing::Span),
 }
 
 impl StreamedResponse {
     pub(super) fn attach_span(&mut self, span: tracing::Span) {
-        if let Body::Network(_, _, slot) = &mut self.body {
+        if let Body::Network(_, _, _, slot) = &mut self.body {
             *slot = span;
         }
     }
@@ -115,13 +115,13 @@ impl StreamedResponse {
     pub fn chunks(self) -> impl Stream<Item = Result<Bytes, Error>> + Send + Unpin + 'static {
         match self.body {
             Body::Read(body) => stream::iter(lines(&body).into_iter().map(Ok)).boxed(),
-            Body::Network(response, idle, span) => {
+            Body::Network(response, idle, deadline, span) => {
                 let redact_url = self.redact_url;
                 stream::try_unfold(
-                    (response, span, self.url),
-                    move |(mut response, span, url)| async move {
-                        let chunk = next_chunk(&mut response, idle, &span, &url, redact_url).await?;
-                        Ok(chunk.map(|chunk| (chunk, (response, span, url))))
+                    (response, deadline, span, self.url),
+                    move |(mut response, deadline, span, url)| async move {
+                        let chunk = next_chunk(&mut response, idle, deadline, &span, &url, redact_url).await?;
+                        Ok(chunk.map(|chunk| (chunk, (response, deadline, span, url))))
                     },
                 )
                 .boxed()
@@ -183,9 +183,11 @@ impl StreamedResponse {
     pub async fn into_response(self) -> Result<Response, Error> {
         let body = match self.body {
             Body::Read(body) => body,
-            Body::Network(mut response, idle, span) => {
+            Body::Network(mut response, idle, deadline, span) => {
                 let mut body = BytesMut::new();
-                while let Some(chunk) = next_chunk(&mut response, idle, &span, &self.url, self.redact_url).await? {
+                while let Some(chunk) =
+                    next_chunk(&mut response, idle, deadline, &span, &self.url, self.redact_url).await?
+                {
                     body.extend_from_slice(&chunk);
                 }
                 body.freeze()
@@ -259,16 +261,31 @@ pub(super) async fn within<T>(
 
 /// Read the next chunk of a network body, waiting up to `idle` for it, in the request's span, which
 /// records a failure.
+/// The wait allowed for the next chunk: the idle timeout, cut to whatever is left before the
+/// request's overall deadline (its `total_timeout`, when one is set), so a streamed body can't
+/// outlive the deadline one idle period at a time.
+pub(super) fn chunk_timeout(idle: Duration, deadline: Option<Instant>, now: Instant) -> Duration {
+    let Some(deadline) = deadline else { return idle };
+    let left = deadline.saturating_duration_since(now).max(Duration::from_nanos(1));
+    if idle.is_zero() { left } else { idle.min(left) }
+}
+
 async fn next_chunk(
     response: &mut reqwest::Response,
     idle: Duration,
+    deadline: Option<Instant>,
     span: &tracing::Span,
     url: &Url,
     redact_url: bool,
 ) -> Result<Option<Bytes>, Error> {
-    let chunk = within(idle, url, redact_url, response.chunk())
-        .instrument(span.clone())
-        .await;
+    let chunk = within(
+        chunk_timeout(idle, deadline, Instant::now()),
+        url,
+        redact_url,
+        response.chunk(),
+    )
+    .instrument(span.clone())
+    .await;
     if let Err(error) = &chunk {
         crate::foundation::telemetry::fail(span, error);
     }
@@ -389,6 +406,27 @@ impl EventParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_timeout_is_cut_to_the_overall_deadline() {
+        let now = Instant::now();
+        assert_eq!(
+            chunk_timeout(Duration::from_secs(30), None, now),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            chunk_timeout(Duration::from_secs(30), Some(now + Duration::from_secs(5)), now),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            chunk_timeout(Duration::ZERO, Some(now + Duration::from_secs(5)), now),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            chunk_timeout(Duration::from_secs(30), Some(now), now),
+            Duration::from_nanos(1)
+        );
+    }
 
     fn parse(chunks: &[&str]) -> Vec<ServerSentEvent> {
         let mut parser = EventParser::default();
