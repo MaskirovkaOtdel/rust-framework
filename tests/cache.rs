@@ -104,8 +104,17 @@ pub(crate) async fn store_contract(app: &Application, cache: &Repository) -> lar
     assert_eq!(cache.increment_or_add("hits", 1, MINUTE).await?, 1);
     assert_eq!(cache.increment_or_add("hits", 2, HOUR).await?, 3);
     assert_eq!(cache.increment_or_add("stock", -1, MINUTE).await?, -1);
-    assert_eq!(cache.increment_or_add("zero", 1, Duration::ZERO).await?, 1);
+    assert!(
+        cache.increment_or_add("zero", 1, Duration::ZERO).await.is_err(),
+        "a zero lifetime on a missing key reports the miss instead of a count that was never stored"
+    );
     assert!(!cache.has("zero").await?, "a zero lifetime adds nothing");
+    cache.add("zero", 5, MINUTE).await?;
+    assert_eq!(
+        cache.increment_or_add("zero", 1, Duration::ZERO).await?,
+        6,
+        "a zero lifetime still changes an existing value"
+    );
     cache.put("name", "Taylor", MINUTE).await?;
     assert!(cache.increment_or_add("name", 1, MINUTE).await.is_err());
     app.travel(MINUTE);

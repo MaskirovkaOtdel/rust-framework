@@ -364,6 +364,8 @@ impl Repository {
     /// # Errors
     ///
     /// Fails when the store can't be written, when the value isn't an integer, or on overflow.
+    /// With a zero lifetime it also fails when the key has no value, because nothing is stored
+    /// for the call to count.
     ///
     /// # Panics
     ///
@@ -372,7 +374,14 @@ impl Repository {
         let context = context();
         let ttl = exact_duration(ttl);
         if ttl.is_zero() {
-            return Ok(self.increment(key, by).await?.unwrap_or(by));
+            // A zero lifetime adds nothing, so a missing key has no stored value to return.
+            // Reporting `by` here would claim a count that was never stored: every call would
+            // return `by` again while `get` stays empty.
+            return self.increment(key, by).await?.ok_or_else(|| {
+                crate::error::fail(format!(
+                    "can't increment `{key}` with a zero lifetime, because it has no value; add it with a lifetime first"
+                ))
+            });
         }
 
         let prefixed = self.key(key);
