@@ -110,7 +110,12 @@ where
     match callbacks::scope(Arc::clone(&transaction.level.frame), callback(&mut transaction)).await {
         Ok(value) => transaction.commit().await.map(|()| value),
         Err(error) => {
-            transaction.rollback_after_error(&error).await?;
+            // The callback's error is the one callers classify (such as for a retry in
+            // `run`), so a rollback that also fails must not replace it. Report the
+            // rollback failure instead, and return the original error.
+            if let Err(rollback_error) = transaction.rollback_after_error(&error).await {
+                crate::error::report(rollback_error);
+            }
             Err(error)
         }
     }

@@ -44,6 +44,36 @@ async fn proxied_postgres(app: &Application) -> laravel::Result<(postgres_proxy:
 }
 
 #[tokio::test]
+async fn a_failed_rollback_does_not_mask_the_callback_error() -> laravel::Result<()> {
+    #[derive(Debug, thiserror::Error)]
+    #[error("the callback failed on purpose")]
+    struct CallbackFailure;
+
+    let app = application();
+    let connection = default_connection(&app).await?;
+    connection
+        .query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        .statement()
+        .await?;
+
+    let error = connection
+        .transaction(async |tx| {
+            // Leave a savepoint open, so rolling the outer transaction back fails...
+            let nested = tx.begin().await?;
+            std::mem::forget(nested);
+            Err::<(), laravel::Error>(CallbackFailure.into())
+        })
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.is::<CallbackFailure>(),
+        "the callback's error should surface, not the rollback's: {error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn raw_queries_bind_values_and_return_rows_counts_and_insert_ids() -> laravel::Result<()> {
     let app = application();
     let manager = app.resolve::<DatabaseManager>().await;

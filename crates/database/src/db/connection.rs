@@ -228,8 +228,9 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// Returns the callback's error after rolling back. Also returns an error when the transaction
-    /// can't begin, commit, or roll back, or when [`after_commit`](super::after_commit) work fails
+    /// Returns the callback's error after rolling back; a rollback that also fails is
+    /// reported, and the callback's error is still the one returned. Also returns an error when the transaction
+    /// can't begin or commit, or when [`after_commit`](super::after_commit) work fails
     /// after the commit, as an [`AfterCommitError`](super::AfterCommitError).
     pub async fn transaction<T, F>(&self, callback: F) -> Result<T>
     where
