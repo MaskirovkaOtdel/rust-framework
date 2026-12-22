@@ -2076,3 +2076,24 @@ fn running_a_large_scheduled_task_keeps_the_scheduler_off_the_stack() {
         .join()
         .expect("running a scheduled task shouldn't overflow the stack");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_scheduled_process_that_outlives_its_timeout_is_killed_and_fails_the_run() {
+    let app = configure()
+        .with_schedule(|schedule, _| {
+            schedule
+                .shell("sleep 30")
+                .timeout(std::time::Duration::from_millis(200))
+                .every_minute();
+        })
+        .create();
+
+    let started = std::time::Instant::now();
+    app.command("schedule:run").await.assert_exit_code(1);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "schedule:run waited {:?} for a process with a 200ms timeout",
+        started.elapsed()
+    );
+}

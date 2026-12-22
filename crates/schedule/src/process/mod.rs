@@ -30,7 +30,7 @@ use crate::error::ErrorInternals as _;
 use crate::time::ExactDuration;
 use driver::Sink;
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Run a command with the default options and wait for its result.
 ///

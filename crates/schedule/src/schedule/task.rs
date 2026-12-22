@@ -37,6 +37,7 @@ pub struct Task {
     pub(super) blocking: bool,
     pub(super) on_one_runner: bool,
     pub(super) overlap_expiration: Option<Duration>,
+    timeout: Option<Duration>,
     action: Action,
     arguments: Vec<OsString>,
     queue: Option<String>,
@@ -105,6 +106,7 @@ impl Task {
             blocking: false,
             on_one_runner: false,
             overlap_expiration: None,
+            timeout: Some(crate::process::DEFAULT_TIMEOUT),
             arguments: Vec::new(),
             queue: None,
             connection: None,
@@ -228,6 +230,27 @@ impl Task {
     /// ```
     pub fn without_overlapping_for(&mut self, duration: impl Into<ZonedDateTimeArithmetic>) -> &mut Self {
         self.overlap_expiration = Some(crate::clock::exact_duration(duration));
+        self
+    }
+
+    /// How long a process task (a command run as its own process, a program, or a shell
+    /// command) may run before the scheduler kills it and the run fails. The default is 60
+    /// seconds, the same default as the standalone [`Process`](crate::process::Process) API;
+    /// before, a scheduled process had no timeout at all, so one hung program held
+    /// `schedule:run` open forever and `schedule:work` started another copy every minute.
+    ///
+    /// `duration` is a span such as `5.minutes()` or a `std::time::Duration`. A zero span
+    /// removes the timeout, as [`without_timeout`](Self::without_timeout) does. The timeout
+    /// doesn't apply to callbacks, jobs, or commands a test runs in its own process.
+    pub fn timeout(&mut self, duration: impl Into<ZonedDateTimeArithmetic>) -> &mut Self {
+        let duration = crate::clock::exact_duration(duration);
+        self.timeout = (!duration.is_zero()).then_some(duration);
+        self
+    }
+
+    /// Let a process task run until it exits, with no timeout.
+    pub fn without_timeout(&mut self) -> &mut Self {
+        self.timeout = None;
         self
     }
 
@@ -676,9 +699,24 @@ impl Task {
             command.stdout(Stdio::null()).stderr(Stdio::null());
         }
 
-        let status = command.status().await.map_err(|error| {
-            crate::Error::from(error).context(format!("failed to start `{}`", self.command_line().unwrap_or_default()))
-        })?;
+        let started = || format!("failed to start `{}`", self.command_line().unwrap_or_default());
+        let mut child = command
+            .spawn()
+            .map_err(|error| crate::Error::from(error).context(started()))?;
+        let status = match self.timeout {
+            Some(limit) => match tokio::time::timeout(limit, child.wait()).await {
+                Ok(status) => status.map_err(|error| crate::Error::from(error).context(started()))?,
+                Err(_) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return Err(crate::Error::from(ProcessTimedOut(limit)));
+                }
+            },
+            None => child
+                .wait()
+                .await
+                .map_err(|error| crate::Error::from(error).context(started()))?,
+        };
         Ok(status.code())
     }
 
@@ -790,6 +828,22 @@ impl fmt::Display for ProcessExited {
 }
 
 impl std::error::Error for ProcessExited {}
+
+/// A scheduled process that was still running when its timeout expired, and was killed.
+#[derive(Debug)]
+struct ProcessTimedOut(Duration);
+
+impl fmt::Display for ProcessTimedOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the process timed out after {} seconds and was killed",
+            self.0.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for ProcessTimedOut {}
 
 inventory::submit! {
     crate::foundation::telemetry::Summarizer(|error| {
