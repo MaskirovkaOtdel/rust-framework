@@ -166,8 +166,14 @@ pub(super) fn slug(name: &str) -> String {
 }
 
 fn url_from_env(env: &Env) -> Option<String> {
-    env.get::<String>("APP_URL")
-        .map(|url| url.trim_end_matches('/').to_owned())
+    env.get::<String>("APP_URL").map(|url| {
+        // Trim one trailing slash, as documented - but never mangle the value itself:
+        // `trim_end_matches` turned `/` into "" and `http://` into `http:`.
+        match url.strip_suffix('/') {
+            Some(trimmed) if !trimmed.is_empty() && !trimmed.ends_with(':') => trimmed.to_owned(),
+            _ => url,
+        }
+    })
 }
 
 impl fmt::Debug for App {
@@ -197,6 +203,21 @@ mod tests {
 
         assert_eq!(env, Environment::Other("preview".to_owned()));
         assert_eq!(env.as_str(), "preview");
+    }
+
+    #[test]
+    fn app_url_loses_one_trailing_slash_but_is_never_mangled() {
+        for (given, expected) in [
+            ("http://localhost/", "http://localhost"),
+            ("http://localhost//", "http://localhost/"),
+            ("http://localhost", "http://localhost"),
+            ("http://", "http://"),
+            ("/", "/"),
+        ] {
+            let app = App::from_env(&Env::from_iter([("APP_URL", given)]));
+
+            assert_eq!(app.url, expected, "APP_URL={given}");
+        }
     }
 
     #[test]
