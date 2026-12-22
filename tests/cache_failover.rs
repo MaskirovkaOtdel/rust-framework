@@ -147,6 +147,46 @@ async fn the_first_store_that_works_is_used() -> laravel::Result<()> {
 }
 
 #[tokio::test]
+async fn forget_and_flush_reach_the_backup_a_key_was_written_to() -> laravel::Result<()> {
+    let (app, primary, _backup) = app();
+    app.freeze_time();
+
+    app.scope(async || {
+        // The primary is down, so both keys land in the backup.
+        primary.set_down(true);
+        cache::put("forgotten", "Abigail", MINUTE).await?;
+        cache::put("flushed", "Abigail", MINUTE).await?;
+        assert_eq!(
+            cache::store("backup")?.get::<String>("forgotten").await?.as_deref(),
+            Some("Abigail")
+        );
+
+        // The primary recovers. Deleting through the failover store has to reach the
+        // backup too, or the keys come back on the next failover read.
+        primary.set_down(false);
+        app.travel(Duration::from_secs(10));
+        assert!(cache::forget("forgotten").await?, "the key was there to forget");
+        cache::flush().await?;
+        assert_eq!(cache::store("backup")?.get::<String>("forgotten").await?, None);
+        assert_eq!(cache::store("backup")?.get::<String>("flushed").await?, None);
+
+        primary.set_down(true);
+        assert_eq!(
+            cache::get::<String>("forgotten").await?,
+            None,
+            "a forgotten key doesn't resurface from the backup"
+        );
+        assert_eq!(
+            cache::get::<String>("flushed").await?,
+            None,
+            "a flushed key doesn't resurface from the backup"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn a_store_that_starts_failing_is_logged_once() -> laravel::Result<()> {
     let (lines, _guard) = Lines::capture();
     let (app, primary, _backup) = app();

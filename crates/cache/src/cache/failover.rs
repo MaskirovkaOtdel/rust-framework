@@ -80,6 +80,88 @@ impl FailoverStore {
         Err(last_error.expect("the last store is always tried"))
     }
 
+    /// Note a member's failure the way [`attempt`](Self::attempt) does, and keep its error.
+    fn note_failure(&self, member: &Member, error: crate::error::Error, last_error: &mut Option<crate::error::Error>) {
+        if member.started_failing() {
+            crate::foundation::telemetry::logging(&error, || {
+                tracing::warn!(
+                    target: crate::foundation::telemetry::CACHE_TARGET,
+                    store = %self.name,
+                    failed_store = %member.name,
+                    %error,
+                    "The cache failed over to its next store",
+                )
+            });
+        }
+        if last_error.is_none() {
+            *last_error = Some(error);
+        }
+    }
+
+    /// Forget a key in every member that can be reached, not just the first healthy one.
+    ///
+    /// Deletion is idempotent, so stopping at the first success leaves the key alive in any
+    /// member it was written to while an earlier member was down, and it resurfaces on a
+    /// later failover read. Members in their failure cooldown are skipped, as in
+    /// [`attempt`](Self::attempt); a member that is down can't be deleted from anyway.
+    /// The call succeeds when at least one member was reached.
+    async fn forget_everywhere(&self, key: &str) -> Result<bool> {
+        let mut deleted = false;
+        let mut reached = false;
+        let mut last_error = None;
+        let last = self.members.len() - 1;
+
+        for (index, member) in self.members.iter().enumerate() {
+            if index < last && member.should_skip() {
+                continue;
+            }
+            match member.store.forget(key).await {
+                Ok(value) => {
+                    member.recovered();
+                    reached = true;
+                    deleted |= value;
+                }
+                Err(error) if error.is::<UnusableValue>() => return Err(error),
+                Err(error) => self.note_failure(member, error, &mut last_error),
+            }
+        }
+
+        if reached {
+            Ok(deleted)
+        } else {
+            Err(last_error.expect("the last store is always tried"))
+        }
+    }
+
+    /// Flush every member that can be reached, for the same reason as
+    /// [`forget_everywhere`](Self::forget_everywhere): flushing only the first healthy
+    /// member leaves every other member's values alive to resurface later.
+    async fn flush_everywhere(&self) -> Result<()> {
+        let mut reached = false;
+        let mut last_error = None;
+        let last = self.members.len() - 1;
+
+        for (index, member) in self.members.iter().enumerate() {
+            if index < last && member.should_skip() {
+                continue;
+            }
+            match member.store.flush().await {
+                Ok(()) => {
+                    member.recovered();
+                    reached = true;
+                }
+                Err(error) if error.is::<UnusableValue>() => return Err(error),
+                Err(error) => self.note_failure(member, error, &mut last_error),
+            }
+        }
+
+        if reached {
+            Ok(())
+        } else {
+            Err(last_error.expect("the last store is always tried"))
+        }
+    }
+
     /// The first store, which holds every lock.
     ///
     /// Locks don't fail over. A lock taken in a later store during an outage would let a second
@@ -138,11 +220,11 @@ impl Store for FailoverStore {
     }
 
     async fn forget(&self, key: &str) -> Result<bool> {
-        self.attempt(|store| store.forget(key)).await
+        self.forget_everywhere(key).await
     }
 
     async fn flush(&self) -> Result<()> {
-        self.attempt(|store| store.flush()).await
+        self.flush_everywhere().await
     }
 
     async fn increment_or_add(&self, key: &str, by: i64, ttl: Duration) -> Result<i64> {
