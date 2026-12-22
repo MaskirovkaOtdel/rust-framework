@@ -43,7 +43,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      # This job doubles as the MSRV check: it pins the toolchain promised by
+      # `rust-version` in the workspace manifest, so a change that needs a
+      # newer Rust fails here instead of breaking users on 1.99.
+      - uses: dtolnay/rust-toolchain@1.99
 
       - uses: Swatinem/rust-cache@v2
         with:
