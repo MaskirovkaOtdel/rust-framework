@@ -201,7 +201,10 @@ impl Env {
     fn record(&self, key: &str, message: String) {
         let mut problems = self.problems();
 
-        if !problems.iter().any(|problem| problem.key == key) {
+        if !problems
+            .iter()
+            .any(|problem| problem.key == key && problem.message == message)
+        {
             problems.push(Problem {
                 key: key.to_owned(),
                 message,
@@ -431,6 +434,21 @@ mod tests {
              - `APP_DEBUG` is set to `maybe`, which is invalid: provided string was not `true` or `false`\n  \
              - `SESSION_LIFETIME` is set to `forever`, which is invalid: invalid digit found in string"
         );
+    }
+
+    #[test]
+    fn distinct_problems_for_one_variable_are_all_listed() {
+        let env = Env::from_iter([("X", "maybe")]);
+        env.get::<bool>("X");
+        env.get::<u64>("X");
+
+        let message = env.validate().unwrap_err().to_string();
+
+        assert!(
+            message.contains("provided string was not `true` or `false`"),
+            "{message}"
+        );
+        assert!(message.contains("invalid digit found in string"), "{message}");
     }
 
     #[test]
