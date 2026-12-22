@@ -292,21 +292,37 @@ impl Sqs {
             return Ok(Opened::Early { envelope, wait });
         }
 
-        let payload = if envelope.cached {
+        if envelope.cached {
             let key = envelope.payload;
-            self.cache()?.get::<String>(&key).await?.unwrap_or_else(|| {
-                tracing::warn!(target: "laravel::queue", key, "A queued job's payload is missing from the cache");
-                String::new()
-            })
-        } else {
-            envelope.payload
-        };
+            let cached = self.cache()?.get::<String>(&key).await?;
+            return Ok(Self::open_cached(key, cached, received));
+        }
 
         Ok(Opened::Due(Reserved {
-            payload,
+            payload: envelope.payload,
             attempts: received.max(1),
             received: Instant::now(),
         }))
+    }
+
+    /// What a cached (overflow) payload opens as. A payload missing from the cache - evicted,
+    /// flushed, or past its TTL - is not a job with an empty payload: opening it as one would
+    /// fail it permanently with nothing to retry. It opens as [`Opened::Missing`] instead, so
+    /// the caller leaves the SQS message undeleted and it is redelivered once its visibility
+    /// expires (and, if the payload never comes back, the queue's own redrive policy decides
+    /// its fate, with the overflow key on record).
+    fn open_cached(key: String, cached: Option<String>, received: u32) -> Opened {
+        match cached {
+            Some(payload) => Opened::Due(Reserved {
+                payload,
+                attempts: received.max(1),
+                received: Instant::now(),
+            }),
+            None => {
+                tracing::warn!(target: "laravel::queue", key, "A queued job's payload is missing from the cache");
+                Opened::Missing { key }
+            }
+        }
     }
 
     async fn receive_until(
@@ -365,6 +381,11 @@ impl Sqs {
                         sqs.delete(&url, &receipt).await
                     })
                     .await??;
+                }
+                Opened::Missing { .. } => {
+                    // The message is not deleted, so it stays invisible until its visibility
+                    // expires and is then redelivered; nothing is failed or lost here.
+                    return Ok(None);
                 }
             }
         }
@@ -534,7 +555,15 @@ struct Message {
 
 pub(crate) enum Opened {
     Due(Reserved),
-    Early { envelope: Envelope, wait: Duration },
+    Early {
+        envelope: Envelope,
+        wait: Duration,
+    },
+    /// The envelope pointed at an overflow payload that is no longer in the cache. The
+    /// message must not be run or deleted: left alone, SQS redelivers it.
+    Missing {
+        key: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -830,6 +859,25 @@ mod tests {
             released_for(Duration::from_secs(60), Duration::from_secs(13 * 60 * 60)),
             0
         );
+    }
+
+    #[test]
+    fn a_cached_payload_missing_from_the_cache_opens_as_missing_not_empty() {
+        let key = format!("{OVERFLOW_PREFIX}gone");
+        match Sqs::open_cached(key.clone(), None, 3) {
+            Opened::Missing { key: missing } => assert_eq!(missing, key),
+            Opened::Due(reserved) => panic!("a missing payload opened as a job: {reserved:?}"),
+            Opened::Early { .. } => panic!("a missing payload opened as an early envelope"),
+        }
+
+        match Sqs::open_cached(key, Some("{\"job\":\"app::Job\"}".into()), 3) {
+            Opened::Due(reserved) => {
+                assert_eq!(reserved.payload, "{\"job\":\"app::Job\"}");
+                assert_eq!(reserved.attempts, 3);
+            }
+            Opened::Missing { .. } => panic!("a present payload opened as missing"),
+            Opened::Early { .. } => panic!("a present payload opened as an early envelope"),
+        }
     }
 
     #[test]

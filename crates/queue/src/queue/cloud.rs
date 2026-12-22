@@ -145,6 +145,11 @@ impl CloudDriver {
                     })
                     .await??;
                 }
+                Opened::Missing { .. } => {
+                    // Not reported processed and not run: the message is left for
+                    // redelivery instead of failing with an empty payload.
+                    return Ok(None);
+                }
             }
         }
     }
