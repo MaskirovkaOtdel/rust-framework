@@ -273,7 +273,10 @@ fn exposed_headers(config: &Cors) -> impl Iterator<Item = &http::HeaderName> {
 }
 
 fn wildcard_origin_pattern(origin: &str) -> OriginPattern {
-    let pattern = regex::escape(origin).replace(r"\*", ".*");
+    // A `*` stands for exactly one DNS label (or one path segment), never for an empty label
+    // or several labels: `https://*.example.com` must not match `https://.example.com` or
+    // `https://a.b.example.com`.
+    let pattern = regex::escape(origin).replace(r"\*", "[^.]+");
     OriginPattern::new(&pattern)
 }
 
@@ -286,6 +289,8 @@ mod tests {
         let wildcard = wildcard_origin_pattern("https://*.example.com");
 
         assert!(wildcard.matches("https://app.example.com"));
+        assert!(!wildcard.matches("https://.example.com"));
+        assert!(!wildcard.matches("https://a.b.example.com"));
         assert!(!wildcard.matches("https://appxexample.com"));
         assert!(!wildcard.matches("https://app.example.com.attacker.dev"));
     }
