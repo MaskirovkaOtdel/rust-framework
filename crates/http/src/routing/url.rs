@@ -99,19 +99,25 @@ pub fn to(path: &str) -> String {
 #[must_use]
 pub fn vendor_asset(namespace: &str, path: &str) -> String {
     let context = Context::expect("laravel::url::vendor_asset()");
-    let url = format!(
-        "{}/vendor/{namespace}/{}",
-        context.origin(),
-        path.trim_start_matches('/')
+    assert!(
+        crate::embed::is_plain_path(namespace) && !namespace.contains('/'),
+        "`{namespace}` isn't an asset namespace: namespaces are plain names, like `inspire`"
     );
+    let path = path.trim_start_matches('/');
+    let url = vendor_url(context.origin(), namespace, path);
 
-    match context
-        .part::<crate::routing::assets::Assets>()
-        .hash(namespace, path.trim_start_matches('/'))
-    {
+    match context.part::<crate::routing::assets::Assets>().hash(namespace, path) {
         Some(hash) => format!("{url}?id={hash}"),
         None => url,
     }
+}
+
+/// The vendor-asset URL for `origin`, with each path segment percent-encoded the way
+/// `url::route` encodes them, so a file name containing spaces, `?`, `#` or `..` can't
+/// malform the URL or escape the `/vendor/<namespace>/` prefix.
+fn vendor_url(origin: &str, namespace: &str, path: &str) -> String {
+    let encoded = path.split('/').map(encode_segment).collect::<Vec<_>>().join("/");
+    format!("{origin}/vendor/{namespace}/{encoded}")
 }
 
 /// A value that can fill a route parameter.
@@ -385,5 +391,26 @@ pub mod __private {
     #[must_use]
     pub fn box_param<'a, T: RouteParam + 'a>(value: T) -> Param<'a> {
         Box::new(value)
+    }
+}
+
+#[cfg(test)]
+mod vendor_asset_tests {
+    use super::vendor_url;
+
+    #[test]
+    fn vendor_asset_paths_are_encoded_per_segment() {
+        assert_eq!(
+            vendor_url("http://localhost", "inspire", "a b/../x.css"),
+            "http://localhost/vendor/inspire/a%20b/%2E%2E/x.css"
+        );
+        assert_eq!(
+            vendor_url("http://localhost", "inspire", "dir/what?.css#frag"),
+            "http://localhost/vendor/inspire/dir/what%3F.css%23frag"
+        );
+        assert_eq!(
+            vendor_url("http://localhost", "inspire", "inspire.css"),
+            "http://localhost/vendor/inspire/inspire.css"
+        );
     }
 }
