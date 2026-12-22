@@ -809,6 +809,16 @@ mod tests {
     }
 
     #[test]
+    fn session_cookies_with_samesite_none_are_always_secure() {
+        let mut config = Config::default();
+        config.app.url = "http://example.com".to_owned();
+        config.session.secure = Some(false);
+        config.session.same_site = laravel_core::cookie::SameSite::None;
+
+        assert_eq!(session_cookie(&config, "s", String::new()).build().secure(), Some(true));
+    }
+
+    #[test]
     fn debug_output_leaves_the_id_out() {
         let session = session();
 

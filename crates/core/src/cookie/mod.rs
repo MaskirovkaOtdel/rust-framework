@@ -12,6 +12,11 @@ pub use self::same_site::SameSite;
 
 /// Whether cookies are sent over HTTPS only, unless a cookie says otherwise.
 pub fn secure(config: &crate::config::Config) -> bool {
+    // Browsers reject `SameSite=None` without `Secure`, so that combination is never emitted:
+    // a `None` session SameSite forces `Secure` on, whatever the other settings say.
+    if config.session.same_site == crate::cookie::same_site::SameSite::None {
+        return true;
+    }
     config
         .session
         .secure
@@ -42,6 +47,10 @@ pub fn apply_defaults(cookie: &mut ::cookie::Cookie<'_>, config: &crate::config:
 
     if cookie.same_site().is_none() {
         cookie.set_same_site(::cookie::SameSite::from(session.same_site));
+    }
+
+    if cookie.same_site() == Some(::cookie::SameSite::None) {
+        cookie.set_secure(true);
     }
 }
 
