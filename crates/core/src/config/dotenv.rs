@@ -20,7 +20,16 @@ pub fn parse(contents: &str) -> Result<Vec<(String, String)>, String> {
 }
 
 fn invalid_line(contents: &str, text: &str) -> String {
-    let Some(at) = contents.find(text) else {
+    // The bad line is a logical line (a multi-line quoted value is one), so look it up among
+    // the logical lines instead of taking the first place its text occurs anywhere in the
+    // file: the same text can appear earlier inside a quoted value or as part of a longer
+    // line, and the first-occurrence search then names the wrong line.
+    let Some(at) = logical_lines(contents)
+        .into_iter()
+        .find(|(_, line)| line == text)
+        .map(|(at, _)| at)
+        .or_else(|| contents.find(text))
+    else {
         return "a line is invalid".to_owned();
     };
     let start = contents[..at].rfind('\n').map_or(0, |newline| newline + 1);
@@ -35,6 +44,111 @@ fn invalid_line(contents: &str, text: &str) -> String {
         Some((name, _)) => format!("line {number} (`{name}`) is invalid"),
         None => format!("line {number} is invalid"),
     }
+}
+
+/// Splits `contents` into logical lines the way dotenvy reads them: a quoted value may span
+/// several physical lines, and a comment ends its line. Returns each logical line's byte
+/// offset and text (without the trailing newline).
+fn logical_lines(contents: &str) -> Vec<(usize, String)> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        Complete,
+        Escape,
+        StrongOpen,
+        StrongOpenEscape,
+        WeakOpen,
+        WeakOpenEscape,
+        WhiteSpace,
+        Comment,
+    }
+
+    fn eval_end_state(state: State, segment: &str) -> (usize, State) {
+        let mut current = state;
+        let mut position = 0;
+        for (index, c) in segment.char_indices() {
+            position = index;
+            current = match current {
+                State::WhiteSpace => match c {
+                    '#' => return (position, State::Comment),
+                    '\\' => State::Escape,
+                    '"' => State::WeakOpen,
+                    '\'' => State::StrongOpen,
+                    _ => State::Complete,
+                },
+                State::Escape => State::Complete,
+                State::Complete => match c {
+                    c if c.is_whitespace() && c != '\n' && c != '\r' => State::WhiteSpace,
+                    '\\' => State::Escape,
+                    '"' => State::WeakOpen,
+                    '\'' => State::StrongOpen,
+                    _ => State::Complete,
+                },
+                State::WeakOpen => match c {
+                    '\\' => State::WeakOpenEscape,
+                    '"' => State::Complete,
+                    _ => State::WeakOpen,
+                },
+                State::WeakOpenEscape => State::WeakOpen,
+                State::StrongOpen => match c {
+                    '\\' => State::StrongOpenEscape,
+                    '\'' => State::Complete,
+                    _ => State::StrongOpen,
+                },
+                State::StrongOpenEscape => State::StrongOpen,
+                State::Comment => unreachable!("a comment returns from the whitespace arm"),
+            };
+        }
+        (position, current)
+    }
+
+    let mut lines = Vec::new();
+    let mut state = State::Complete;
+    let mut buffer = String::new();
+    let mut start = 0;
+    let mut offset = 0;
+
+    for chunk in contents.split_inclusive('\n') {
+        if buffer.is_empty() {
+            start = offset;
+        }
+        offset += chunk.len();
+        let segment_start = buffer.len();
+        buffer.push_str(chunk);
+
+        // dotenvy returns a line that starts with `#` as an empty (comment) line at once.
+        if buffer.trim_start().starts_with('#') {
+            lines.push((start, String::new()));
+            buffer.clear();
+            state = State::Complete;
+            continue;
+        }
+
+        let (position, next) = eval_end_state(state, chunk);
+        state = next;
+        match state {
+            State::Complete => {
+                let mut line = std::mem::take(&mut buffer);
+                if line.ends_with('\n') {
+                    line.pop();
+                    if line.ends_with('\r') {
+                        line.pop();
+                    }
+                }
+                lines.push((start, line));
+            }
+            State::Comment => {
+                buffer.truncate(segment_start + position);
+                lines.push((start, std::mem::take(&mut buffer)));
+                state = State::Complete;
+            }
+            _ => {}
+        }
+    }
+    if !buffer.is_empty() {
+        lines.push((start, buffer));
+    }
+
+    lines
 }
 
 pub fn value<'a>(vars: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -120,6 +234,15 @@ mod tests {
             assert!(message.contains(expected), "{message}");
             assert!(!message.contains("secret"), "{message}");
         }
+    }
+
+    #[test]
+    fn a_bad_line_inside_an_earlier_quoted_value_still_names_its_own_line() {
+        // The malformed line's text also occurs verbatim inside the multi-line quoted
+        // value above it; the error must name line 4, not line 2.
+        let contents = "KEY=\"first\nBAD LINE\nrest\"\nBAD LINE\n";
+
+        assert_eq!(parse(contents).unwrap_err(), "line 4 is invalid");
     }
 
     #[test]
