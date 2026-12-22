@@ -223,7 +223,10 @@ fn payload(origin: &str, path: &str, query: Option<&str>) -> String {
         .unwrap_or(&origin);
 
     let url = format!("{origin}{path}");
-    let mut payload = url.trim_end_matches('/').to_owned();
+    // Sign the path byte-for-byte: a trailing slash is part of the path, so a signature for
+    // `/invoices/1` must not also validate `/invoices/1/`. Only the root path keeps the old
+    // equivalence, because the bare origin and the origin with `/` are the same URL.
+    let mut payload = if path == "/" { origin.to_owned() } else { url };
 
     if let Some(query) = query.filter(|query| !query.is_empty()) {
         payload.push('?');
@@ -437,11 +440,15 @@ mod tests {
     }
 
     #[test]
-    fn payloads_ignore_case_default_ports_and_trailing_slashes() {
+    fn payloads_ignore_case_and_default_ports_but_bind_trailing_slashes() {
         assert_eq!(payload("HTTPS://Example.com:443", "/", None), "https://example.com");
         assert_eq!(
             payload("http://example.com:80", "/users/", Some("a=1")),
-            "http://example.com/users?a=1"
+            "http://example.com/users/?a=1"
+        );
+        assert_ne!(
+            payload("http://example.com", "/users", None),
+            payload("http://example.com", "/users/", None)
         );
         assert_eq!(
             payload("http://example.com:8080", "/", Some("")),
