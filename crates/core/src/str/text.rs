@@ -54,22 +54,43 @@ pub(super) fn excerpt(text: &str, phrase: &str, radius: usize) -> Option<String>
 }
 
 fn find_ignoring_case(text: &str, phrase: &str) -> Option<(usize, usize)> {
-    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+    if phrase.is_empty() {
+        return Some((0, 0));
+    }
 
-    text.char_indices()
-        .map(|(index, _)| index)
-        .chain([text.len()])
-        .find_map(|start| {
-            let mut rest = text[start..].char_indices();
-            for wanted in phrase.chars() {
-                let (_, c) = rest.next()?;
-                if lower(c) != lower(wanted) {
-                    return None;
-                }
+    // Compare on the fully lowercased text and phrase. Folding per single char and keeping
+    // only the first folded char made `\u{130}` (which folds to `i` plus a combining dot)
+    // compare equal to a plain `i`. Each folded char remembers which original char it came
+    // from, and a match must cover whole original chars on both ends, so a phrase that
+    // matches only part of one char's fold never counts.
+    let mut folded: Vec<(char, usize, usize)> = Vec::new();
+    for (index, c) in text.char_indices() {
+        for lower in c.to_lowercase() {
+            folded.push((lower, index, c.len_utf8()));
+        }
+    }
+    let wanted: Vec<char> = phrase.chars().flat_map(char::to_lowercase).collect();
+
+    'starts: for start in 0..folded.len() {
+        // A match starts at the first folded char of an original char.
+        if start > 0 && folded[start].1 == folded[start - 1].1 {
+            continue;
+        }
+        for (offset, wanted) in wanted.iter().enumerate() {
+            if folded.get(start + offset).map(|(c, _, _)| c) != Some(wanted) {
+                continue 'starts;
             }
-            let end = rest.next().map_or(text.len(), |(index, _)| start + index);
-            Some((start, end))
-        })
+        }
+        let last = start + wanted.len() - 1;
+        // ...and ends at the last folded char of an original char.
+        if folded.get(last + 1).is_some_and(|next| next.1 == folded[last].1) {
+            continue;
+        }
+        let end = folded[last].1 + folded[last].2;
+        return Some((folded[start].1, end));
+    }
+
+    None
 }
 
 pub(super) fn mask(value: &str, character: char, range: impl RangeBounds<usize>) -> String {
@@ -253,6 +274,13 @@ mod tests {
     #[case("This is my name", "my", 0, Some("...my..."))]
     #[case("Ölçü birimi", "birimi", 2, Some("...ü birimi"))]
     #[case("This is my name", "nothing", 3, None)]
+    // `\u{130}` folds to `i` plus a combining dot, so a plain `i` must not match it...
+    #[case("\u{130}stanbul", "i", 100, None)]
+    // ...but the full fold does.
+    #[case("\u{130}STANBUL", "i\u{307}stanbul", 100, Some("\u{130}STANBUL"))]
+    // `\u{df}` does not fold to `ss`, so these stay unmatched in both directions.
+    #[case("STRASSE", "stra\u{df}e", 100, None)]
+    #[case("Die Stra\u{df}e ist alt", "STRASSE", 100, None)]
     fn excerpts_surround_the_phrase(
         #[case] text: &str,
         #[case] phrase: &str,
