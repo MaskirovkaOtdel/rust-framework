@@ -781,6 +781,86 @@ async fn a_lock_that_timed_out_can_be_taken_again_and_stays_held() -> laravel::R
         .await
 }
 
+/// A store whose first `get` mutates the key before returning the value it read, the
+/// interleaving the default `touch` used to lose: mode 1 deletes the key, mode 2 replaces it.
+struct RacyTouch {
+    inner: MemoryStore,
+    mode: u8,
+    mutated: std::sync::atomic::AtomicBool,
+}
+
+impl RacyTouch {
+    fn new(mode: u8) -> Self {
+        Self {
+            inner: MemoryStore::default(),
+            mode,
+            mutated: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl Store for RacyTouch {
+    async fn get(&self, key: &str) -> laravel::Result<Option<String>> {
+        let value = self.inner.get(key).await?;
+        if !self.mutated.swap(true, Ordering::SeqCst) {
+            match self.mode {
+                1 => {
+                    self.inner.forget(key).await?;
+                }
+                _ => {
+                    self.inner.put(key, "newer".to_owned(), MINUTE).await?;
+                }
+            }
+        }
+        Ok(value)
+    }
+    async fn put(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<()> {
+        self.inner.put(key, value, ttl).await
+    }
+    async fn add(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<bool> {
+        self.inner.add(key, value, ttl).await
+    }
+    async fn increment(&self, key: &str, by: i64) -> laravel::Result<Option<i64>> {
+        self.inner.increment(key, by).await
+    }
+    async fn forget(&self, key: &str) -> laravel::Result<bool> {
+        self.inner.forget(key).await
+    }
+    async fn flush(&self) -> laravel::Result<()> {
+        self.inner.flush().await
+    }
+    async fn compare_and_swap(
+        &self,
+        key: &str,
+        current: Option<&str>,
+        new: String,
+        ttl: Duration,
+    ) -> laravel::Result<bool> {
+        self.inner.compare_and_swap(key, current, new, ttl).await
+    }
+}
+
+#[tokio::test]
+async fn default_touch_does_not_resurrect_or_clobber_a_value_changed_mid_touch() -> laravel::Result<()> {
+    let deleted = RacyTouch::new(1);
+    deleted.put("report", "stale".to_owned(), MINUTE).await?;
+    assert!(
+        !Store::touch(&deleted, "report", MINUTE).await?,
+        "a deleted key stays deleted"
+    );
+    assert_eq!(deleted.inner.get("report").await?, None);
+
+    let replaced = RacyTouch::new(2);
+    replaced.put("report", "stale".to_owned(), MINUTE).await?;
+    assert!(Store::touch(&replaced, "report", MINUTE).await?);
+    assert_eq!(
+        replaced.inner.get("report").await?.as_deref(),
+        Some("newer"),
+        "touch extends the newer value's life, not the stale read's"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn restored_locks_are_released_by_their_owner_token() -> laravel::Result<()> {
     app()

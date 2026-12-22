@@ -164,20 +164,39 @@ pub trait Store: Send + Sync + 'static {
 
     /// Give a value that hasn't expired a new expiry, `ttl` from now, and say whether the key had
     /// a value.
-    /// By default, `touch` reads the value and stores it again. A store can override `touch` to do
-    /// it in one step.
+    /// By default, `touch` reads the value and stores it again with
+    /// [`compare_and_swap`](Self::compare_and_swap), so a value another caller deleted or
+    /// replaced in between isn't resurrected or overwritten: the read is retried against
+    /// the newer value instead. A store that doesn't implement `compare_and_swap` falls
+    /// back to storing the read value again, which isn't atomic - such a store should
+    /// override `touch` (or `compare_and_swap`) to do the work in one step.
     ///
     /// # Errors
     ///
-    /// Fails when the store can't be read or written.
+    /// Fails when the store can't be read or written, or when the value keeps changing
+    /// while it's touched.
     fn touch(&self, key: &str, ttl: Duration) -> impl Future<Output = Result<bool>> + Send {
         async move {
-            let Some(value) = self.get(key).await? else {
-                return Ok(false);
-            };
-            self.put(key, value, ttl).await?;
+            for _ in 0..3 {
+                let Some(value) = self.get(key).await? else {
+                    return Ok(false);
+                };
+                match self.compare_and_swap(key, Some(&value), value.clone(), ttl).await {
+                    Ok(true) => return Ok(true),
+                    // The value changed or was deleted after the read; read it again
+                    // rather than putting the stale value back.
+                    Ok(false) => {}
+                    Err(error) if error.to_string().contains("can't compare and swap") => {
+                        self.put(key, value, ttl).await?;
+                        return Ok(true);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
 
-            Ok(true)
+            Err(crate::error::fail(format!(
+                "the cached value of `{key}` kept changing while it was touched"
+            )))
         }
     }
 
