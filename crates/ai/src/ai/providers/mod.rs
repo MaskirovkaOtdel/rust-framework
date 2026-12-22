@@ -352,6 +352,16 @@ pub(crate) fn parse_openai_embeddings_response(
     }
 
     indexed.sort_by_key(|(idx, _)| *idx);
+    // Indices must be exactly a permutation of `0..n`: a duplicate or out-of-range
+    // index would otherwise silently hand one input another input's vector.
+    if indexed.iter().enumerate().any(|(expected, (idx, _))| *idx != expected) {
+        return Err(Error::from(ProviderError::new(
+            provider,
+            None,
+            "embeddings response `index` values are not a permutation of the requested inputs",
+            false,
+        )));
+    }
     let embeddings = indexed.into_iter().map(|(_, emb)| emb).collect();
 
     let usage_obj = payload.get("usage");
@@ -593,4 +603,31 @@ pub(crate) fn map_gemini_http_error(provider: &str, response: &Response) -> Erro
 
     let failoverable = status >= 500 || status == 408;
     Error::from(ProviderError::new(provider, Some(status), message, failoverable))
+}
+
+#[cfg(test)]
+mod d30_tests {
+    use super::parse_openai_embeddings_response;
+    use serde_json::json;
+
+    #[test]
+    fn embeddings_duplicate_index_is_an_error() {
+        let payload = json!({"data": [
+            {"index": 0, "embedding": [1.0, 0.0]},
+            {"index": 0, "embedding": [0.0, 1.0]}
+        ]});
+        assert!(parse_openai_embeddings_response("test", "m", &payload).is_err());
+    }
+
+    #[test]
+    fn embeddings_out_of_order_indices_are_sorted() {
+        let payload = json!({"data": [
+            {"index": 1, "embedding": [0.0, 1.0]},
+            {"index": 0, "embedding": [1.0, 0.0]}
+        ]});
+        let resp = parse_openai_embeddings_response("test", "m", &payload).unwrap();
+        assert_eq!(resp.embeddings.len(), 2);
+        assert_eq!(resp.embeddings[0].as_slice(), &[1.0, 0.0]);
+        assert_eq!(resp.embeddings[1].as_slice(), &[0.0, 1.0]);
+    }
 }
