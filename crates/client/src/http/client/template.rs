@@ -12,7 +12,17 @@ const RESERVED: &AsciiSet = &CONTROLS
     .add(b'`')
     .add(b'{')
     .add(b'|')
-    .add(b'}');
+    .add(b'}')
+    // Structural characters stay encoded even in `{+name}` values: a raw `#`
+    // would truncate the URL into a fragment, `?` would inject query
+    // parameters, `%` would smuggle pre-encoded sequences (such as
+    // `%2e%2e%2f`) past parsing, and `@`/`:` would confuse the authority.
+    // `/` stays raw so a whole base URL or multi-segment path still works.
+    .add(b'#')
+    .add(b'?')
+    .add(b'%')
+    .add(b'@')
+    .add(b':');
 
 pub(super) fn expand(url: &str, parameters: Option<&[(String, String)]>) -> Result<String, String> {
     let Some(parameters) = parameters else {
@@ -79,6 +89,23 @@ mod tests {
             let error = expand("/users/{login}", Some(parameters(&[("login", value)]).as_slice())).unwrap_err();
             assert!(error.contains("`login` can't be"), "{error}");
         }
+    }
+
+    #[test]
+    fn reserved_expansion_encodes_url_structure_but_keeps_slashes() {
+        let expanded = expand(
+            "https://api.example.com/{+p}",
+            Some(parameters(&[("p", "x?admin=1#frag")]).as_slice()),
+        )
+        .unwrap();
+        assert_eq!(expanded, "https://api.example.com/x%3Fadmin=1%23frag");
+
+        let expanded = expand(
+            "https://{+host}/v1/{+path}",
+            Some(parameters(&[("host", "api.example.com:8443"), ("path", "a/b%2e%2e")]).as_slice()),
+        )
+        .unwrap();
+        assert_eq!(expanded, "https://api.example.com%3A8443/v1/a/b%252e%252e");
     }
 
     #[test]
