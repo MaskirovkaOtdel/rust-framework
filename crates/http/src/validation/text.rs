@@ -193,7 +193,6 @@ pub(super) fn confirmed(field: &Field<'_>) -> Option<Message> {
 }
 
 pub(super) fn hex_color(text: &str) -> bool {
-    let text = text.strip_suffix('\n').unwrap_or(text);
     text.strip_prefix('#')
         .is_some_and(|s| matches!(s.len(), 3 | 4 | 6 | 8) && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
@@ -336,4 +335,16 @@ pub(super) fn mac_address(s: &str) -> bool {
             b.is_ascii_hexdigit()
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hex_color_rejects_a_trailing_newline() {
+        assert!(super::hex_color("#fff"));
+        assert!(super::hex_color("#aabbcc"));
+        assert!(!super::hex_color("#fff\n"));
+        assert!(!super::hex_color("#aabbcc\n"));
+        assert!(!super::hex_color("#fff "));
+    }
 }
