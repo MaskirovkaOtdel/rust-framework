@@ -502,7 +502,8 @@ impl<S: HasFeatures> OptionalFeatures<S> for Option<&S> {
     }
 }
 
-/// A user's key is its type's name and ID, as `User|42`.
+/// A user's key is its type's full path and ID, as `app::models::User|42`, so two types
+/// that happen to share a short name in different modules never share a scope.
 impl<U: Authenticatable> HasFeatures for U {
     /// # Panics
     ///
@@ -511,7 +512,7 @@ impl<U: Authenticatable> HasFeatures for U {
         let id = crate::auth::id_string(&self.auth_id())
             .unwrap_or_else(|error| panic!("the user's ID doesn't serialize: {error}"));
 
-        ScopeKey::new(short_type_name(std::any::type_name::<U>()), id)
+        ScopeKey::new(full_type_name(std::any::type_name::<U>()), id)
     }
 }
 
@@ -543,11 +544,10 @@ impl HasFeatures for Global {
     }
 }
 
-/// `User` for `app::models::User`, and `Account` for `app::Account<Admin>`.
-fn short_type_name(path: &'static str) -> &'static str {
-    let path = path.split_once('<').map_or(path, |(path, _)| path);
-
-    path.rsplit_once("::").map_or(path, |(_, name)| name)
+/// The full type path without generic arguments: `app::models::User` stays
+/// `app::models::User`, and `app::Account<Admin>` becomes `app::Account`.
+fn full_type_name(path: &'static str) -> &'static str {
+    path.split_once('<').map_or(path, |(path, _)| path)
 }
 
 /// The scope of application-wide features, which the free functions check.
@@ -1232,4 +1232,17 @@ async fn all_for<S: HasFeatures>(scope: Option<&S>) -> Result<serde_json::Map<St
     let externals = check::externals(&[check::key_of(scope)]).await?;
 
     check::values(registered(scope), externals).await
+}
+
+#[cfg(test)]
+mod d21_tests {
+    use super::full_type_name;
+
+    #[test]
+    fn full_type_name_distinguishes_same_short_name_in_different_modules() {
+        assert_eq!(full_type_name("app::models::User"), "app::models::User");
+        assert_eq!(full_type_name("admin::User"), "admin::User");
+        assert_ne!(full_type_name("app::models::User"), full_type_name("admin::User"));
+        assert_eq!(full_type_name("app::Account<Admin>"), "app::Account");
+    }
 }
