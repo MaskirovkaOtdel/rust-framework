@@ -760,6 +760,35 @@ async fn block_waits_for_the_lock_or_times_out() -> laravel::Result<()> {
 }
 
 #[tokio::test]
+async fn block_makes_a_final_attempt_at_the_deadline() -> laravel::Result<()> {
+    app()
+        .scope(async || {
+            let store = cache::manager().default_store()?;
+            let holder = store.lock("reports", MINUTE);
+            // The default poll interval is 250ms: with a 600ms wait the attempts used to
+            // land at 0/250/500ms and give up, missing a lock freed at 550ms.
+            let waiter = store.lock("reports", MINUTE);
+            assert!(holder.acquire().await?);
+
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(550)).await;
+                holder.release().await
+            };
+            let (released, report) = tokio::join!(
+                release,
+                waiter
+                    .block(Duration::from_millis(600))
+                    .get(|| async { Ok("generated") })
+            );
+
+            assert!(released?);
+            assert_eq!(report?, "generated");
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn a_lock_that_timed_out_can_be_taken_again_and_stays_held() -> laravel::Result<()> {
     app()
         .scope(async || {

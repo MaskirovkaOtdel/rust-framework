@@ -454,7 +454,8 @@ impl Block<'_> {
                 return Ok(());
             }
 
-            if started.elapsed() + self.lock.between_attempts > self.wait {
+            let elapsed = started.elapsed();
+            if elapsed >= self.wait {
                 return Err(Error::new(
                     423,
                     LockTimeout {
@@ -464,7 +465,9 @@ impl Block<'_> {
                 ));
             }
 
-            tokio::time::sleep(self.lock.between_attempts).await;
+            // Sleep only to the deadline, not a whole poll interval past it, so a lock
+            // freed in the last partial interval still gets a final attempt.
+            tokio::time::sleep(self.lock.between_attempts.min(self.wait - elapsed)).await;
         }
     }
 }
