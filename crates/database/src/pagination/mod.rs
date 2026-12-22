@@ -387,19 +387,25 @@ impl<T> Paginator<T> {
     #[expect(clippy::single_range_in_vec_init, reason = "each range is one run of page links")]
     fn windows(&self) -> Vec<std::ops::RangeInclusive<u64>> {
         let (current, last, side) = (self.current_page(), self.last_page(), self.on_each_side);
-        if last < side * 2 + 8 {
+        // `side` comes from the caller and can be absurd (it often carries a request-derived
+        // number), so every sum saturates: a huge side means "every page", never an overflow
+        // panic in debug builds or a wrapped, corrupt window in release builds.
+        if last < side.saturating_mul(2).saturating_add(8) {
             return vec![1..=last];
         }
-        let window = side + 4;
+        let window = side.saturating_add(4);
         let start = 1..=2;
         let finish = last - 1..=last;
 
         if current <= window {
-            vec![1..=window + side, finish]
+            vec![1..=window.saturating_add(side), finish]
         } else if current > last - window {
-            vec![start, last + 1 - (window + side)..=last]
+            vec![
+                start,
+                last.saturating_add(1).saturating_sub(window.saturating_add(side))..=last,
+            ]
         } else {
-            vec![start, current - side..=current + side, finish]
+            vec![start, current - side..=current.saturating_add(side), finish]
         }
     }
 }
@@ -851,5 +857,23 @@ fn pending<P>(
         name: name.to_owned(),
         requested: None,
         fetch: Box::new(fetch),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_absurd_on_each_side_shows_every_page_instead_of_overflowing() {
+        // Regression: `side * 2 + 8` and friends were unchecked, so a request-derived
+        // `on_each_side(u64::MAX)` panicked on overflow in debug builds and wrapped to a
+        // corrupt window in release builds.
+        let page = Paginator::new(vec![1], 100, 10, 1).on_each_side(u64::MAX);
+        assert_eq!(page.windows(), vec![1..=10]);
+        assert!(!page.links().is_empty());
+
+        let page = Paginator::new(vec![1], 100, 10, 5).on_each_side(u64::MAX / 2);
+        assert_eq!(page.windows(), vec![1..=10]);
     }
 }
