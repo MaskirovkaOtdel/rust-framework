@@ -400,6 +400,12 @@ impl Client {
         if let Some(root) = root_cert(&options, client_has_root_cert()) {
             env.push(("PGSSLROOTCERT", root));
         }
+        if let Some((cert, key)) =
+            client_identity(options.ssl_client_cert.as_deref(), options.ssl_client_key.as_deref())?
+        {
+            env.push(("PGSSLCERT", cert.into()));
+            env.push(("PGSSLKEY", key.into()));
+        }
         let database = options
             .database
             .as_deref()
@@ -444,6 +450,12 @@ impl Client {
         }
         if let Some(root) = ssl_ca(&options) {
             lines.push(format!("ssl-ca={}", quote(&root.to_string_lossy())));
+        }
+        if let Some((cert, key)) =
+            client_identity(options.ssl_client_cert.as_deref(), options.ssl_client_key.as_deref())?
+        {
+            lines.push(format!("ssl-cert={}", quote(&cert.to_string_lossy())));
+            lines.push(format!("ssl-key={}", quote(&key.to_string_lossy())));
         }
         lines.push(String::new());
         let defaults = temporary(lines.join("\n").as_bytes())?;
@@ -590,6 +602,20 @@ fn failed(program: &str, stderr: &str) -> crate::Error {
     crate::error::fail(format!("`{program}` failed: {stderr}"))
 }
 
+/// The client certificate and key the external clients authenticate with, when the connection
+/// has both. The drivers refuse a lone certificate or key, so the dump clients do the same
+/// instead of silently connecting with no client identity against a server that requires one.
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+fn client_identity<'a>(cert: Option<&'a Path>, key: Option<&'a Path>) -> Result<Option<(&'a Path, &'a Path)>> {
+    match (cert, key) {
+        (Some(cert), Some(key)) => Ok(Some((cert, key))),
+        (None, None) => Ok(None),
+        _ => Err(crate::error::fail(
+            "TLS client authentication requires both `ssl_client_cert` and `ssl_client_key`",
+        )),
+    }
+}
+
 /// The root certificate for the PostgreSQL clients to verify the server with: the connection's,
 /// when the connection verifies the server. `verify-full` without one trusts the system's roots, as
 /// the connection does, unless the client has a root certificate of its own.
@@ -654,6 +680,47 @@ mod tests {
         };
 
         root_cert(&options, client_has_root_cert).map(|root| root.into_string().unwrap())
+    }
+
+    fn identity(url: &str) -> crate::Result<Option<(String, String)>> {
+        let manager = DatabaseManager::new(&Database::default(), "");
+        let connection = manager.connect(ConnectionConfig::new(url)).unwrap();
+        let DriverOptions::Postgres(options) =
+            DriverOptions::resolve(&connection.writer_source(), Path::new(""), None).unwrap()
+        else {
+            unreachable!("the URL is a PostgreSQL URL")
+        };
+
+        Ok(
+            client_identity(options.ssl_client_cert.as_deref(), options.ssl_client_key.as_deref())?
+                .map(|(cert, key)| (cert.to_string_lossy().into_owned(), key.to_string_lossy().into_owned())),
+        )
+    }
+
+    #[test]
+    fn postgres_clients_get_the_connections_client_certificate_and_key() {
+        let url = "postgres://app@db/app?sslcert=/etc/ssl/client.crt&sslkey=/etc/ssl/client.key";
+        assert_eq!(
+            identity(url).unwrap(),
+            Some(("/etc/ssl/client.crt".to_owned(), "/etc/ssl/client.key".to_owned()))
+        );
+        assert_eq!(identity("postgres://app@db/app").unwrap(), None);
+    }
+
+    #[test]
+    fn a_lone_client_certificate_or_key_stops_the_dump_clients_like_the_drivers() {
+        for url in [
+            "postgres://app@db/app?sslcert=/etc/ssl/client.crt",
+            "postgres://app@db/app?sslkey=/etc/ssl/client.key",
+        ] {
+            let error = identity(url).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("both `ssl_client_cert` and `ssl_client_key`"),
+                "{url}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -755,6 +822,26 @@ mod mysql_tests {
                 assert_eq!(ca(&url).as_deref(), Some(Path::new("/etc/ssl/ca.pem")), "{url}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn mysql_clients_get_the_connections_client_certificate_and_key() {
+        let manager = DatabaseManager::new(&Database::default(), "");
+        let connection = manager
+            .connect(ConnectionConfig::new(
+                "mysql://app@db/app?sslcert=/etc/ssl/client.crt&sslkey=/etc/ssl/client.key",
+            ))
+            .unwrap();
+        let client = Client::mysql(&connection).await.unwrap();
+        let defaults = std::fs::read_to_string(client._defaults.as_ref().unwrap().path()).unwrap();
+        assert!(defaults.contains("ssl-cert=\"/etc/ssl/client.crt\""), "{defaults}");
+        assert!(defaults.contains("ssl-key=\"/etc/ssl/client.key\""), "{defaults}");
+
+        let plain = manager.connect(ConnectionConfig::new("mysql://app@db/app")).unwrap();
+        let client = Client::mysql(&plain).await.unwrap();
+        let defaults = std::fs::read_to_string(client._defaults.as_ref().unwrap().path()).unwrap();
+        assert!(!defaults.contains("ssl-cert="), "{defaults}");
+        assert!(!defaults.contains("ssl-key="), "{defaults}");
     }
 
     #[test]
