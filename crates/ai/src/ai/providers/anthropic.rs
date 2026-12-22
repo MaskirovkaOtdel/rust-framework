@@ -292,7 +292,7 @@ impl TextProvider for AnthropicProvider {
         }
 
         let payload: Value = response.json()?;
-        Ok(parse_response(&self.name, &request.model, &payload))
+        parse_response(&self.name, &request.model, &payload)
     }
 }
 
@@ -544,7 +544,7 @@ impl AnthropicStreamState {
     }
 }
 
-fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> StepResponse {
+fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Result<StepResponse> {
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
@@ -590,7 +590,16 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
         .map(map_anthropic_stop_reason)
         .unwrap_or(FinishReason::Stop);
 
-    StepResponse {
+    if raw_finish_reason.is_none() {
+        return Err(Error::from(ProviderError::new(
+            provider,
+            None,
+            "Anthropic response is missing its `stop_reason`".to_owned(),
+            false,
+        )));
+    }
+
+    Ok(StepResponse {
         text,
         reasoning,
         tool_calls,
@@ -608,7 +617,7 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
         continuation_token: None,
         replay_blocks,
         citations,
-    }
+    })
 }
 
 fn block_type(block: &Value) -> &str {
@@ -1095,4 +1104,22 @@ fn parse_citation(value: Option<&Value>) -> Option<Citation> {
         title: value.get("title").and_then(Value::as_str).map(str::to_owned),
         cited_text: value.get("cited_text").and_then(Value::as_str).map(str::to_owned),
     })
+}
+
+#[cfg(test)]
+mod d25_tests {
+    use super::parse_response;
+    use serde_json::json;
+
+    #[test]
+    fn nonstreaming_missing_stop_reason_is_an_error() {
+        let payload = json!({"content": [{"type": "text", "text": "hi"}]});
+        assert!(parse_response("test", "m", &payload).is_err());
+    }
+
+    #[test]
+    fn nonstreaming_well_formed_response_is_ok() {
+        let payload = json!({"content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn"});
+        assert!(parse_response("test", "m", &payload).is_ok());
+    }
 }

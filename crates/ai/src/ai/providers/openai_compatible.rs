@@ -458,7 +458,7 @@ impl TextProvider for OpenAiCompatibleProvider {
         }
 
         let payload: Value = response.json()?;
-        Ok(parse_response(&self.name, &request.model, &payload))
+        parse_response(&self.name, &request.model, &payload)
     }
 }
 
@@ -686,8 +686,15 @@ impl ChatStreamState {
     }
 }
 
-fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> StepResponse {
-    let choice = payload.pointer("/choices/0").unwrap_or(&Value::Null);
+fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Result<StepResponse> {
+    let Some(choice) = payload.pointer("/choices/0") else {
+        return Err(Error::from(ProviderError::new(
+            provider,
+            None,
+            "chat response is missing its `choices` array".to_owned(),
+            false,
+        )));
+    };
     let message = choice.get("message").unwrap_or(&Value::Null);
     let text = content_text(message).unwrap_or_default();
     let reasoning = message
@@ -731,7 +738,16 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
             FinishReason::ToolCalls
         });
 
-    StepResponse {
+    if raw_finish_reason.is_none() && tool_calls.is_empty() {
+        return Err(Error::from(ProviderError::new(
+            provider,
+            None,
+            "chat response is missing its `finish_reason`".to_owned(),
+            false,
+        )));
+    }
+
+    Ok(StepResponse {
         text,
         reasoning,
         tool_calls,
@@ -749,7 +765,7 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
         continuation_token: None,
         replay_blocks: Vec::new(),
         citations: Vec::new(),
-    }
+    })
 }
 
 /// Reads `content` as text. Some endpoints, such as Cloudflare Workers AI, send numeric text as a JSON number.
@@ -889,5 +905,28 @@ fn map_chat_finish(reason: &str) -> FinishReason {
         "length" => FinishReason::Length,
         "content_filter" => FinishReason::ContentFilter,
         _ => FinishReason::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod d25_tests {
+    use super::parse_response;
+    use serde_json::json;
+
+    #[test]
+    fn nonstreaming_missing_choices_is_an_error() {
+        assert!(parse_response("test", "m", &json!({})).is_err());
+    }
+
+    #[test]
+    fn nonstreaming_missing_finish_reason_is_an_error() {
+        let payload = json!({"choices": [{"message": {"content": "hi"}}]});
+        assert!(parse_response("test", "m", &payload).is_err());
+    }
+
+    #[test]
+    fn nonstreaming_well_formed_response_is_ok() {
+        let payload = json!({"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]});
+        assert!(parse_response("test", "m", &payload).is_ok());
     }
 }

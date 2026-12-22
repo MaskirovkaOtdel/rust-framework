@@ -598,7 +598,7 @@ impl TextProvider for OpenAiProvider {
         }
 
         let payload: Value = response.json()?;
-        let mut step = parse_response(&self.name, &request.model, &payload);
+        let mut step = parse_response(&self.name, &request.model, &payload)?;
         if self.stateless {
             step.continuation_token = None;
         }
@@ -849,7 +849,7 @@ impl OpenAiStreamState {
     }
 }
 
-fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> StepResponse {
+fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Result<StepResponse> {
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
@@ -911,11 +911,30 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
     }
 
     let response_id = payload.get("id").and_then(Value::as_str).map(str::to_owned);
-    let status = payload.get("status").and_then(Value::as_str).unwrap_or("completed");
+    let status = payload.get("status").and_then(Value::as_str).ok_or_else(|| {
+        Error::from(ProviderError::new(
+            provider,
+            None,
+            "OpenAI response is missing its `status` field".to_owned(),
+            false,
+        ))
+    })?;
+    if status == "failed" {
+        let message = payload
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("the response failed");
+        return Err(Error::from(ProviderError::new(
+            provider,
+            None,
+            format!("OpenAI response failed: {message}"),
+            false,
+        )));
+    }
     let incomplete_reason = payload.pointer("/incomplete_details/reason").and_then(Value::as_str);
     let finish_reason = map_openai_finish(status, incomplete_reason, !tool_calls.is_empty());
 
-    StepResponse {
+    Ok(StepResponse {
         text,
         reasoning,
         tool_calls,
@@ -933,7 +952,7 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
         response_id,
         replay_blocks,
         citations,
-    }
+    })
 }
 
 fn trailing_continuation_messages(messages: &[Message]) -> &[Message] {
@@ -1148,4 +1167,27 @@ fn parse_annotation(value: Option<&Value>) -> Option<Citation> {
         title: value.get("title").and_then(Value::as_str).map(str::to_owned),
         cited_text: None,
     })
+}
+
+#[cfg(test)]
+mod d25_tests {
+    use super::parse_response;
+    use serde_json::json;
+
+    #[test]
+    fn nonstreaming_failed_status_is_an_error() {
+        let payload = json!({"id": "r1", "status": "failed", "output": []});
+        assert!(parse_response("test", "m", &payload).is_err());
+    }
+
+    #[test]
+    fn nonstreaming_missing_status_is_an_error() {
+        assert!(parse_response("test", "m", &json!({})).is_err());
+    }
+
+    #[test]
+    fn nonstreaming_completed_status_is_ok() {
+        let payload = json!({"id": "r1", "status": "completed", "output": []});
+        assert!(parse_response("test", "m", &payload).is_ok());
+    }
 }
