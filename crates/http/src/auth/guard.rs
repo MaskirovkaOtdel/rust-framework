@@ -1074,12 +1074,14 @@ impl<U: Authenticatable> Auth<U> {
 
         match user {
             Some(user) => {
+                // Rotate the remember token on every remember-cookie login: the token that
+                // just authenticated is replaced in the provider and in a fresh cookie, so a
+                // disclosed token stops working as soon as it's legitimately used once.
+                let token = try_random(TOKEN_LENGTH)?;
+                state.provider.update_remember_token(&user, &token).await?;
+                self.queue_remember_cookie(state, &user, token)?;
                 self.start_session(state, &user)?;
-                {
-                    let mut current = self.current();
-                    current.remember_token = Some(remembered.token.clone());
-                    current.via_remember = true;
-                }
+                self.current().via_remember = true;
                 self.set_user(Loaded::User(Arc::new(user.clone())));
                 emit(LoggedIn {
                     user: user.clone(),

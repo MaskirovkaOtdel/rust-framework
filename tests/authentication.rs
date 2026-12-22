@@ -894,6 +894,26 @@ async fn remember_cookies_log_users_in_until_they_log_out() {
 }
 
 #[tokio::test]
+async fn remember_cookies_rotate_the_token_on_use() {
+    let (app, users) = with_taylor().await;
+    let response = log_in(&app, "secret-password", true).await;
+    let remember = response.cookie("remember_web").expect("a remember cookie");
+    let before = users.get("taylor@example.com").remember_token.clone();
+
+    let remembered = app.get("/dashboard").cookie("remember_web", &remember).await;
+    remembered.assert_ok().assert_see("Hello, taylor@example.com");
+    let rotated = remembered.cookie("remember_web").expect("a rotated remember cookie");
+    assert_ne!(rotated, remember);
+    assert_ne!(users.get("taylor@example.com").remember_token, before);
+
+    // The pre-rotation cookie no longer logs anyone in.
+    app.get("/dashboard")
+        .cookie("remember_web", &remember)
+        .await
+        .assert_redirect_to("http://localhost/login");
+}
+
+#[tokio::test]
 async fn via_remember_reports_whether_the_remember_cookie_authenticated_this_request() {
     async fn status(auth: Auth<User>) -> laravel::Result<String> {
         let via_remember = auth.via_remember().await?;
