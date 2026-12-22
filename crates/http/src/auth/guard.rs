@@ -772,19 +772,33 @@ impl<U: Authenticatable> Auth<U> {
 
     async fn log_in(&self, user: &U, remember: bool) -> Result<()> {
         let state = self.stateful("login")?;
-        self.start_session(state, user)?;
 
-        if remember {
-            let token = match user.remember_token().filter(|token| !token.is_empty()) {
-                Some(token) => token.to_owned(),
+        // The fallible remember-token work runs before the session gains the auth record:
+        // StartSession saves the session even when the handler returns an error, so a failure
+        // after `start_session` would persist a logged-in session for a login the caller was
+        // told had failed.
+        let token = if remember {
+            match user.remember_token().filter(|token| !token.is_empty()) {
+                Some(token) => Some(token.to_owned()),
                 None => {
                     let token = try_random(TOKEN_LENGTH)?;
                     state.provider.update_remember_token(user, &token).await?;
-                    token
+                    Some(token)
                 }
-            };
+            }
+        } else {
+            None
+        };
 
-            self.queue_remember_cookie(state, user, token)?;
+        self.start_session(state, user)?;
+
+        if let Some(token) = token
+            && let Err(error) = self.queue_remember_cookie(state, user, token)
+        {
+            // The cookie couldn't be queued, so the login fails - and the auth record must
+            // not stay in the session the middleware is about to save.
+            state.session.forget(SESSION_KEY);
+            return Err(error);
         }
 
         self.set_user(Loaded::User(Arc::new(user.clone())));

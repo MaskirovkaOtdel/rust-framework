@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,7 @@ impl From<&User> for Address {
 struct Users {
     users: Mutex<Vec<User>>,
     finds: AtomicUsize,
+    fail_remember_token: AtomicBool,
 }
 
 impl Users {
@@ -100,6 +101,9 @@ impl UserProvider for Users {
     }
 
     async fn update_remember_token(&self, user: &User, token: &str) -> laravel::Result<()> {
+        if self.fail_remember_token.load(Ordering::SeqCst) {
+            return Err(laravel::abort_with(500, "The remember token store is down."));
+        }
         self.update(user.id, |user| user.remember_token = Some(token.into()));
         Ok(())
     }
@@ -600,6 +604,22 @@ async fn attempts_log_users_in_and_the_session_keeps_them_logged_in() {
         .assert_ok()
         .assert_see("Hello, taylor@example.com");
     app.get("/dashboard").await.assert_redirect_to("http://localhost/login");
+}
+
+#[tokio::test]
+async fn a_failed_remember_token_write_does_not_leave_a_logged_in_session() {
+    let (app, users) = with_taylor().await;
+    users.fail_remember_token.store(true, Ordering::SeqCst);
+
+    let failed = log_in(&app, "secret-password", true).await;
+    failed.assert_status(500);
+
+    // The error response's session cookie must not authenticate the next request: the login
+    // was reported as failed, so the session it carries has to be a guest's.
+    app.get("/dashboard")
+        .with_cookies_from(&failed)
+        .await
+        .assert_redirect_to("http://localhost/login");
 }
 
 #[tokio::test]
