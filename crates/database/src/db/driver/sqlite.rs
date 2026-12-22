@@ -452,6 +452,44 @@ fn open_sqlite(options: &SqliteOptions) -> Result<Connection, DatabaseError> {
     Ok(conn)
 }
 
+/// Whether `sql` holds a statement that inserts rows: its first keyword, after any
+/// `WITH` clause's closing parenthesis, is `INSERT` or `REPLACE`. Used to tell an insert
+/// that reuses the previous rowid apart from a statement that inserted nothing.
+fn statement_inserts(sql: &str) -> bool {
+    let mut rest = sql.trim_start();
+    loop {
+        let word_end = rest
+            .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+            .unwrap_or(rest.len());
+        match rest[..word_end].to_ascii_uppercase().as_str() {
+            "INSERT" | "REPLACE" => return true,
+            "WITH" => {
+                let Some(close) = rest.rfind(')') else { return false };
+                rest = rest[close + 1..].trim_start();
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether any statement in a `;`-separated batch inserts rows.
+fn batch_inserts(sql: &str) -> bool {
+    sql.split(';').any(statement_inserts)
+}
+
+/// The `last_insert_id` a statement reports: the connection's rowid only when the
+/// statement actually inserted. `sqlite3_last_insert_rowid()` is connection-sticky - it
+/// is 0 before any insert and keeps the previous insert's rowid after statements that
+/// insert nothing - so a statement reports an ID only when the rowid moved, or when an
+/// INSERT/REPLACE changed rows while landing on the same rowid as the previous insert.
+fn inserted_id(before_rowid: i64, after_rowid: i64, inserts: bool, rows_affected: u64) -> Option<LastInsertId> {
+    if after_rowid != before_rowid || (inserts && rows_affected > 0) {
+        Some(LastInsertId::Signed(after_rowid))
+    } else {
+        None
+    }
+}
+
 fn worker_loop(conn: Connection, rx: &mpsc::Receiver<Command>) {
     while let Ok(command) = rx.recv() {
         match command {
@@ -464,11 +502,13 @@ fn worker_loop(conn: Connection, rx: &mpsc::Receiver<Command>) {
             Command::ExecuteSimple { sql, reply } => {
                 let res = (|| {
                     let before = conn.total_changes();
+                    let before_rowid = conn.last_insert_rowid();
+                    let inserts = batch_inserts(&sql);
                     conn.execute_batch(&sql).map_err(map_rusqlite_error)?;
                     let diff = conn.total_changes().saturating_sub(before);
                     Ok(DriverResult {
                         rows_affected: diff,
-                        last_insert_id: Some(LastInsertId::Signed(conn.last_insert_rowid())),
+                        last_insert_id: inserted_id(before_rowid, conn.last_insert_rowid(), inserts, diff),
                     })
                 })();
                 let _ = reply.send(res);
@@ -600,6 +640,7 @@ fn run_execute(
     persistent: bool,
 ) -> Result<DriverResult, DatabaseError> {
     let before = conn.total_changes();
+    let before_rowid = conn.last_insert_rowid();
     with_stmt(conn, sql, persistent, |stmt| {
         let mut rows = stmt
             .query(rusqlite::params_from_iter(params.iter()))
@@ -610,7 +651,12 @@ fn run_execute(
     let rows_affected = conn.total_changes().saturating_sub(before);
     Ok(DriverResult {
         rows_affected,
-        last_insert_id: Some(LastInsertId::Signed(conn.last_insert_rowid())),
+        last_insert_id: inserted_id(
+            before_rowid,
+            conn.last_insert_rowid(),
+            statement_inserts(sql),
+            rows_affected,
+        ),
     })
 }
 
@@ -635,11 +681,14 @@ fn run_result_sets(
         })?;
         offset += count;
         let before = conn.total_changes();
+        let before_rowid = conn.last_insert_rowid();
         let rows = read_rows_from_stmt(&mut stmt, slice)?;
         let rows_affected = conn.total_changes().saturating_sub(before);
         let result = DriverResult {
             rows_affected,
-            last_insert_id: Some(LastInsertId::Signed(conn.last_insert_rowid())),
+            // A batch statement's own SQL text isn't exposed, so this path reports an ID
+            // only when the rowid moved.
+            last_insert_id: inserted_id(before_rowid, conn.last_insert_rowid(), false, rows_affected),
         };
         sets.push((rows, result));
     }
@@ -987,4 +1036,35 @@ fn sqlite_type_mismatch(expected: &str, actual: &SqliteCell) -> crate::Error {
     crate::error::fail(format!(
         "mismatched types; Rust type `{expected}` is not compatible with SQLite type `{kind}`"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_detection_reads_the_first_keyword() {
+        assert!(statement_inserts("INSERT INTO t VALUES (1)"));
+        assert!(statement_inserts("  replace into t values (1)"));
+        assert!(statement_inserts("WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x"));
+        assert!(!statement_inserts("UPDATE t SET a = 1"));
+        assert!(!statement_inserts("WITH x AS (SELECT 1) SELECT * FROM x"));
+        assert!(!statement_inserts("DELETE FROM t"));
+        assert!(batch_inserts("CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1);"));
+        assert!(!batch_inserts("CREATE TABLE t (a INTEGER); UPDATE t SET a = 1;"));
+    }
+
+    #[test]
+    fn a_statement_that_inserted_nothing_reports_no_insert_id() {
+        // Fresh connection: the sticky rowid is 0 before any insert.
+        assert_eq!(inserted_id(0, 0, false, 0), None);
+        // An UPDATE after an insert keeps the previous rowid, but inserted nothing.
+        assert_eq!(inserted_id(1, 1, false, 1), None);
+        // A real insert moves the rowid.
+        assert_eq!(inserted_id(1, 2, true, 1), Some(LastInsertId::Signed(2)));
+        // An INSERT that lands on the same rowid as the previous insert still counts.
+        assert_eq!(inserted_id(2, 2, true, 1), Some(LastInsertId::Signed(2)));
+        // An INSERT that changed nothing (such as INSERT OR IGNORE on a conflict) doesn't.
+        assert_eq!(inserted_id(2, 2, true, 0), None);
+    }
 }

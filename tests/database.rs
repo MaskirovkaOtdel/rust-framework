@@ -44,6 +44,38 @@ async fn proxied_postgres(app: &Application) -> laravel::Result<(postgres_proxy:
 }
 
 #[tokio::test]
+async fn sqlite_statements_that_insert_nothing_report_no_insert_id() -> laravel::Result<()> {
+    let app = application();
+    let connection = default_connection(&app).await?;
+    connection
+        .query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        .statement()
+        .await?;
+
+    // A fresh connection's sticky rowid is 0, but an UPDATE inserted nothing.
+    let updated = connection.query("UPDATE items SET name = 'x'").statement().await?;
+    assert_eq!(updated.last_insert_id()?, None);
+
+    let inserted = connection
+        .query("INSERT INTO items (name) VALUES ('a')")
+        .insert()
+        .await?;
+    assert_eq!(inserted.last_insert_id()?, Some(1));
+
+    // The UPDATE below reuses the pooled connection, whose sticky rowid is still 1.
+    let updated = connection
+        .query("UPDATE items SET name = 'b' WHERE id = 1")
+        .statement()
+        .await?;
+    assert_eq!(updated.rows_affected(), 1);
+    assert_eq!(updated.last_insert_id()?, None);
+
+    let deleted = connection.query("DELETE FROM items WHERE id = 1").statement().await?;
+    assert_eq!(deleted.last_insert_id()?, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn raw_queries_bind_values_and_return_rows_counts_and_insert_ids() -> laravel::Result<()> {
     let app = application();
     let manager = app.resolve::<DatabaseManager>().await;
