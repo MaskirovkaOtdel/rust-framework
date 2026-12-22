@@ -647,22 +647,30 @@ pub(super) fn byte_range(range: Option<&str>, size: u64) -> Result<Option<(u64, 
     let Some((start, end)) = value.split_once('-') else {
         return Ok(None);
     };
-    if size == 0 {
-        return Err(());
-    }
+    // RFC 9110 s.14.2: a syntactically invalid range set is ignored (full body, 200); only a
+    // parseable but unsatisfiable range gets a 416. So every parse failure below is `Ok(None)`,
+    // matching how multi-range and dash-less values were already treated.
     if start.is_empty() {
-        let length: u64 = end.parse().map_err(|_| ())?;
-        if length == 0 {
+        let Ok(length) = end.parse::<u64>() else {
+            return Ok(None);
+        };
+        if length == 0 || size == 0 {
             return Err(());
         }
         let length = length.min(size);
         return Ok(Some((size - length, length)));
     }
-    let start: u64 = start.parse().map_err(|_| ())?;
+    let Ok(start) = start.parse::<u64>() else {
+        return Ok(None);
+    };
+    if size == 0 {
+        return Err(());
+    }
     let end = if end.is_empty() {
         size - 1
     } else {
-        end.parse::<u64>().map_err(|_| ())?.min(size - 1)
+        let Ok(end) = end.parse::<u64>() else { return Ok(None) };
+        end.min(size - 1)
     };
     if start >= size || start > end {
         return Err(());
@@ -697,4 +705,27 @@ fn slice(stream: ByteStream, skip: u64, remaining: u64) -> ByteStream {
             .into())
         },
     ))
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::byte_range;
+
+    #[test]
+    fn invalid_single_ranges_are_ignored_not_416() {
+        assert_eq!(byte_range(Some("bytes=x-5"), 100), Ok(None));
+        assert_eq!(byte_range(Some("bytes=5-x"), 100), Ok(None));
+        assert_eq!(byte_range(Some("bytes=-x"), 100), Ok(None));
+        assert_eq!(byte_range(Some("bytes=0-1,5-6"), 100), Ok(None));
+        assert_eq!(byte_range(Some("bytes=abc"), 100), Ok(None));
+    }
+
+    #[test]
+    fn unsatisfiable_ranges_still_get_416() {
+        assert_eq!(byte_range(Some("bytes=100-200"), 100), Err(()));
+        assert_eq!(byte_range(Some("bytes=50-40"), 100), Err(()));
+        assert_eq!(byte_range(Some("bytes=-0"), 100), Err(()));
+        assert_eq!(byte_range(Some("bytes=0-9"), 100), Ok(Some((0, 10))));
+        assert_eq!(byte_range(Some("bytes=-10"), 100), Ok(Some((90, 10))));
+    }
 }
