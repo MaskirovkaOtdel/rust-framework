@@ -234,8 +234,16 @@ impl Run {
                     } else {
                         repeat_cursor = (position + 1) % due.len();
                     }
-                    repeats[index] = task.repeat_seconds.map(|seconds| checked + Duration::from_secs(u64::from(seconds)));
+                    let was_repeat = repeats[index].is_some();
+                    repeats[index] = task
+                        .repeat_seconds
+                        .map(|seconds| checked + aligned_delay(crate::now().timestamp().as_nanosecond(), seconds));
                     if active[index] {
+                        // A repeat that lands while the task's previous run is still
+                        // going is dropped, and says so like every other skip...
+                        if was_repeat {
+                            failed |= emit(ScheduledTaskSkipped { task: task.info() }).await;
+                        }
                         continue;
                     }
                     active[index] = true;
@@ -715,10 +723,51 @@ fn remaining_minute(now: Timestamp) -> Duration {
     Duration::from_nanos((60_000_000_000 - nanos) as u64)
 }
 
+/// How long from `now` (nanoseconds since the epoch) to the next second that
+/// a task repeating every `seconds` seconds is aligned to. Repeats are aligned
+/// to the epoch, as `Task::next_run` reports them, rather than to the instant
+/// the previous repeat happened to be dispatched, which drifted by however
+/// long dispatch took and could drop the repeat that crossed the minute.
+fn aligned_delay(now: i128, seconds: u8) -> Duration {
+    let period = i128::from(seconds) * 1_000_000_000;
+    let next = (now.div_euclid(period) + 1) * period;
+    Duration::from_nanos(u64::try_from(next - now).unwrap_or(0))
+}
+
 async fn emit<E: Send + Sync + 'static>(event: E) -> bool {
     let Err(error) = panic::catch(event::dispatch(event)).await else {
         return false;
     };
     Context::expect("scheduler event failure").report(error);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nanos(timestamp: &str) -> i128 {
+        timestamp.parse::<Timestamp>().unwrap().as_nanosecond()
+    }
+
+    #[test]
+    fn repeats_align_to_the_epoch_not_the_dispatch_instant() {
+        // Dispatched at .900 into a second, an every-second task fires again
+        // on the next whole second, 100ms later, not a second after dispatch...
+        assert_eq!(
+            aligned_delay(nanos("2026-01-01T00:00:00.900Z"), 1),
+            Duration::from_millis(100)
+        );
+        // ...and a thirty-second task dispatched at :45.500 fires at the next
+        // minute, as `next_run` advertises...
+        assert_eq!(
+            aligned_delay(nanos("2026-01-01T00:00:45.500Z"), 30),
+            Duration::from_millis(14_500)
+        );
+        // Exactly on a boundary, the next repeat is a full period away...
+        assert_eq!(
+            aligned_delay(nanos("2026-01-01T00:00:30Z"), 30),
+            Duration::from_secs(30)
+        );
+    }
 }
