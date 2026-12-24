@@ -1240,7 +1240,17 @@ pub async fn update(Valid(form): Valid<UpdateProfile>) -> laravel::Result<Redire
 }
 ```
 
-The date comparison rules (`after`, `today_or_after`, and the rest) only understand the standard formats. So to compare a date that arrives in another format, parse it in your handler and compare it there.
+The date comparison rules (`after`, `today_or_after`, and the rest) read a field in its own `date_format`, so you may compare dates that arrive in another format too:
+
+```rust
+#[laravel::input]
+pub struct StoreBooking {
+    #[validate(required, date_format("%d/%m/%Y"))]
+    starts_on: String,
+    #[validate(required, date_format("%d/%m/%Y"), after(starts_on))]
+    ends_on: String,
+}
+```
 
 <a name="formats"></a>
 ### Formats

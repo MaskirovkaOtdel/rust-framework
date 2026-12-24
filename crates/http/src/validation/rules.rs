@@ -756,6 +756,10 @@ impl Rule {
     /// [`Rule::datetime`] accepts. Timestamps compare as instants, to the nanosecond. Comparing a
     /// calendar date with a timestamp fails. A value that's neither fails with the `date` message.
     ///
+    /// A field with [`Rule::date_format`] is read in its own formats instead, which may also
+    /// describe a time of day, or a date and time without an offset. When only this field has
+    /// formats, the other field may use them too.
+    ///
     /// The argument always names a field, never a literal date, and resolves relative to the
     /// current object. The comparison fails when the other field is missing, null, or malformed.
     ///
@@ -781,8 +785,9 @@ impl Rule {
 
     /// Requires a date after today. Today is the current date in UTC, as
     /// [`laravel::time::today`](crate::time::today) returns it. A timestamp that
-    /// [`Rule::datetime`] accepts compares by its date in UTC. A value that's neither a date nor a
-    /// timestamp fails with the `date` message.
+    /// [`Rule::datetime`] accepts compares by its date in UTC, and a field with
+    /// [`Rule::date_format`] is read in its own formats. A value without a date fails with the
+    /// `date` message.
     ///
     /// ```
     /// use laravel::validation::{Rule, Rules};
@@ -1562,6 +1567,13 @@ impl Rule {
 
     pub(super) const fn queries_database(&self) -> bool {
         matches!(self.kind, Kind::Database(_))
+    }
+
+    pub(super) fn date_formats(&self) -> Option<&[String]> {
+        match &self.kind {
+            Kind::DateFormat(formats) => Some(formats),
+            _ => None,
+        }
     }
 
     pub(super) const fn item_limit(&self) -> Option<usize> {

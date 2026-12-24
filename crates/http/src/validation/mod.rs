@@ -640,6 +640,8 @@ pub struct Field<'a> {
     /// Path segments of `object`, so confirmation redaction never splits map keys containing `.`.
     parent_segments: &'a [String],
     rules: &'a Rules,
+    /// The rules being checked on this field itself.
+    own_rules: &'a [Rule],
     presentation: &'a Presentation,
     pub(super) request: Option<&'a Request>,
     message_override: Option<&'a str>,
@@ -798,6 +800,14 @@ impl<'a> Field<'a> {
     pub(super) fn label_of(&self, name: &str) -> Option<String> {
         let relative = name.strip_prefix(self.scope)?;
         self.rules.label_for(relative.strip_prefix('.').unwrap_or(relative))
+    }
+
+    pub(super) fn date_formats(&self) -> &'a [String] {
+        self.own_rules.iter().find_map(Rule::date_formats).unwrap_or_default()
+    }
+
+    pub(super) fn other_date_formats(&self, name: &str) -> Option<Vec<String>> {
+        self.rules.date_formats_for(name)
     }
 
     pub(super) fn other_decoded(&self, name: &str) -> DecodedRef<'a> {
@@ -1891,6 +1901,18 @@ impl Rules {
         }
         None
     }
+
+    fn date_formats_for(&self, path: &str) -> Option<Vec<String>> {
+        self.0.iter().find_map(|(declared_name, definition)| {
+            definition.names(declared_name).find_map(|name| {
+                if path == name {
+                    return definition.rules.iter().find_map(Rule::date_formats).map(<[_]>::to_vec);
+                }
+                let rest = path.strip_prefix(name)?.strip_prefix('.')?;
+                definition.resolved_schema()?.date_formats_for(Some(rest))
+            })
+        })
+    }
 }
 
 struct ValidateContext<'a> {
@@ -1921,6 +1943,7 @@ impl ValidateContext<'_> {
             scope: walk.scope(owner.scope),
             parent_segments: walk.parent_segments(owner.scope),
             rules: owner.rules,
+            own_rules: &[],
             presentation,
             request: self.request,
             message_override: None,
@@ -2628,6 +2651,19 @@ impl Schema {
             Self::Values(_) | Self::Password => None,
         }
     }
+
+    /// The date formats declared at `path` inside this schema, or on the schema itself without a path.
+    fn date_formats_for(&self, path: Option<&str>) -> Option<Vec<String>> {
+        match (self, path) {
+            (Self::Values(rules) | Self::And(rules, _), None) => {
+                rules.iter().find_map(Rule::date_formats).map(<[_]>::to_vec)
+            }
+            (Self::Nullable(inner) | Self::And(_, inner), _) => inner.date_formats_for(path),
+            (Self::Object(rules), Some(path)) => rules.date_formats_for(path),
+            (Self::List(inner) | Self::Map(inner), Some(path)) => inner.date_formats_for(split_segment(path).1),
+            _ => None,
+        }
+    }
 }
 
 fn split_segment(path: &str) -> (&str, Option<&str>) {
@@ -3016,6 +3052,10 @@ async fn validate_matching_rules(
     if !selected && !rules.iter().any(Rule::reports_on_items) {
         return Ok(true);
     }
+    let field = &Field {
+        own_rules: rules,
+        ..*field
+    };
     let bail = rules.iter().any(Rule::is_bail);
     for rule in rules {
         if !filter(rule) || (!selected && !rule.reports_on_items()) {
