@@ -19,6 +19,14 @@ const CHUNK: usize = 200;
 /// the number it read, and how many times a claim tries to take a token that changes hands.
 const RESUME_TRIES: usize = 10;
 
+/// How many times `resume` itself retries numbering its value before giving
+/// up. Numbering is read-max-then-insert, so under a burst of concurrent
+/// resumes for one token most attempts collide on the primary key; ten tries
+/// (the [`RESUME_TRIES`] the other loops use) lose values outright, so this
+/// loop retries far longer, backing off between attempts, and only fails
+/// once the burst has had ample time to drain.
+const RESUME_NUMBER_ATTEMPTS: usize = 100;
+
 const RUN_COLUMNS: [&str; 13] = [
     "id",
     "workflow",
@@ -490,7 +498,14 @@ impl Store for DatabaseStore {
             return Ok(Delivery::NotFound);
         };
         let mut numbered = false;
-        for _ in 0..RESUME_TRIES {
+        for attempt in 0..RESUME_NUMBER_ATTEMPTS {
+            if attempt > 0 {
+                // Another resume took the number this one read; wait briefly
+                // - longer each time, up to a cap - before reading the new
+                // maximum, instead of spinning against the same contenders...
+                let backoff = u64::try_from(attempt).unwrap_or(u64::MAX).min(20);
+                tokio::time::sleep(Duration::from_millis(backoff)).await;
+            }
             let last: Option<i64> = self.kept(&owner, token)?.use_write_connection().max("number").await?;
             let row = values! {
                 run_id: owner.as_str(),
