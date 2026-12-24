@@ -33,6 +33,13 @@ impl MySqlConn {
     pub(crate) async fn connect(options: &MySqlOptions, deadline: tokio::time::Instant) -> Result<Self, DatabaseError> {
         crate::tls::install_crypto_provider();
 
+        if !options.charset.is_empty() && !options.charset.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(DatabaseError::Protocol(format!(
+                "the MySQL charset `{}` can't be used: a charset name may only hold letters, digits, and underscores",
+                options.charset
+            )));
+        }
+
         if options.enable_cleartext_plugin && matches!(options.ssl_mode, SslMode::Disable | SslMode::Prefer) {
             return Err(DatabaseError::Tls(
                 "`enable_cleartext_plugin` requires `SslMode::Require`, `SslMode::VerifyCa`, or `SslMode::VerifyFull`"
@@ -77,12 +84,10 @@ impl MySqlConn {
         tokio::time::timeout_at(deadline, async {
             wrapper.execute_simple("SET time_zone = '+00:00'").await?;
             if !options.charset.eq_ignore_ascii_case("utf8mb4") && !options.charset.is_empty() {
-                let safe_charset = options.charset.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-                if safe_charset {
-                    wrapper
-                        .execute_simple(&format!("SET NAMES {}", options.charset))
-                        .await?;
-                }
+                // `connect` has already rejected a charset that isn't safe to name here.
+                wrapper
+                    .execute_simple(&format!("SET NAMES {}", options.charset))
+                    .await?;
             }
             Ok::<_, DatabaseError>(())
         })
@@ -929,6 +934,20 @@ mod tests {
         options.enable_cleartext_plugin = true;
         assert!(mysql_async::Opts::from(build_opts(&options, Some(ssl))).enable_cleartext_plugin());
         assert!(!mysql_async::Opts::from(build_opts(&options, None)).enable_cleartext_plugin());
+    }
+
+    #[tokio::test]
+    async fn connect_refuses_an_unsafe_charset_before_connecting() {
+        for charset in ["utf8mb4 ", "utf8mb4; SET @x = 1", "utf-8"] {
+            let options = MySqlOptions::new().charset(charset);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            let error = MySqlConn::connect(&options, deadline).await.err().unwrap();
+            assert!(
+                matches!(error, DatabaseError::Protocol(_)),
+                "{charset}: expected a protocol error, got {error}"
+            );
+            assert!(error.to_string().contains(charset), "{error}");
+        }
     }
 
     #[tokio::test]
