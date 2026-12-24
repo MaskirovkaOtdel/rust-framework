@@ -137,7 +137,9 @@ impl TestResponse {
     }
 
     fn set_cookie(&self, name: &str) -> Option<cookie::Cookie<'static>> {
-        self.set_cookies().find(|cookie| cookie.name() == name)
+        // A response may set one name twice; browsers and cookie jars apply the last one,
+        // so the assertions and `cookie()` read that one too.
+        self.set_cookies().filter(|cookie| cookie.name() == name).last()
     }
 
     pub(super) fn set_cookies(&self) -> impl Iterator<Item = cookie::Cookie<'static>> {

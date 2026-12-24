@@ -111,6 +111,11 @@ fn app() -> Application {
                     route.get("/cookies/set", || async {
                         Response::new("set").with_cookie(("theme", "dark"))
                     });
+                    route.get("/cookies/twice", || async {
+                        Response::new("set")
+                            .with_cookie(("theme", "dark"))
+                            .with_cookie(("theme", "light"))
+                    });
                     route.get("/cookies/theme", theme);
                     route.post("/cookies/login", || async {
                         Redirect::to("/cookies/welcome")
@@ -184,6 +189,11 @@ fn app() -> Application {
                     route.get("/list", || async { Json(json!({ "items": [2, 1], "tags": ["rust"] })) });
                     route.get("/cookies/set", || async {
                         Response::new("set").with_cookie(("theme", "dark"))
+                    });
+                    route.get("/cookies/twice", || async {
+                        Response::new("set")
+                            .with_cookie(("theme", "dark"))
+                            .with_cookie(("theme", "light"))
                     });
                     route.get("/cookies/forget", || async {
                         Response::new("forgotten").without_cookie("theme")
@@ -702,6 +712,16 @@ async fn cookies_are_asserted_as_the_application_set_them(#[case] uri: &str, #[c
         message.starts_with("expected the `theme` cookie to be `light`, but it's `dark`\n"),
         "{message}"
     );
+}
+
+#[tokio::test]
+async fn a_cookie_set_twice_reads_as_the_last_value() {
+    let response = app().get("/cookies/twice").await;
+
+    // Browsers and cookie jars apply the last `Set-Cookie` of a repeated name, so the
+    // testing helpers read that one too, not the superseded first value.
+    assert_eq!(response.cookie("theme").as_deref(), Some("light"));
+    response.assert_cookie("theme", "light");
 }
 
 #[tokio::test]
