@@ -197,7 +197,7 @@ impl<M: Model> Changes<M> {
             .iter()
             .filter_map(|field| {
                 let (old, new) = ((field.value)(&before), (field.value)(&after));
-                (old != new).then(|| Change {
+                (!same_value(&old, &new)).then(|| Change {
                     column: field.name,
                     old: old.into_owned(),
                     new: new.into_owned(),
@@ -237,7 +237,32 @@ impl<M: Model> Changes<M> {
     }
 
     fn differs(&self, field: &super::Field<M>, model: &M) -> bool {
-        (field.value)(self.before()) != (field.value)(model)
+        !same_value(&(field.value)(self.before()), &(field.value)(model))
+    }
+}
+
+/// Whether two stored values count as the same for dirty checking. Plain `f32`/`f64`
+/// equality says `NaN != NaN`, so a model holding a `NaN` float column (PostgreSQL
+/// `float4`/`float8` can store one; MySQL and SQLite can't) read back unchanged was
+/// "changed" on every save - a spurious UPDATE, `updated_at` bump and `Updated` event.
+/// Two `NaN`s in the same column are the same stored value, here and in a vector's
+/// elements. This is only the dirty check's comparison; `Value`'s own `PartialEq`
+/// keeps the IEEE meaning everywhere else.
+fn same_value(old: &Value<'_>, new: &Value<'_>) -> bool {
+    fn same_f64(a: f64, b: f64) -> bool {
+        a == b || a.is_nan() && b.is_nan()
+    }
+
+    match (old, new) {
+        (Value::Real(Some(a)), Value::Real(Some(b))) => same_f64(f64::from(*a), f64::from(*b)),
+        (Value::Double(Some(a)), Value::Double(Some(b))) => same_f64(*a, *b),
+        (Value::Vector(Some(a)), Value::Vector(Some(b))) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(a, b)| same_f64(f64::from(*a), f64::from(*b)))
+        }
+        _ => old == new,
     }
 }
 
@@ -438,4 +463,32 @@ pub(super) fn fire<E: Send + Sync + 'static>(event: E) -> BoxFuture<'static, Res
 
         dispatch.await
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::same_value;
+    use crate::db::Value;
+
+    #[test]
+    fn a_nan_float_column_is_not_a_change_from_itself() {
+        assert!(same_value(
+            &Value::Double(Some(f64::NAN)),
+            &Value::Double(Some(f64::NAN))
+        ));
+        assert!(same_value(&Value::Real(Some(f32::NAN)), &Value::Real(Some(f32::NAN))));
+        assert!(same_value(
+            &Value::Vector(Some(Cow::Borrowed(&[f32::NAN, 1.0][..]))),
+            &Value::Vector(Some(Cow::Borrowed(&[f32::NAN, 1.0][..]))),
+        ));
+        // Real changes still count, including NaN to a number and back.
+        assert!(!same_value(&Value::Double(Some(f64::NAN)), &Value::Double(Some(1.0))));
+        assert!(!same_value(&Value::Double(Some(1.0)), &Value::Double(Some(f64::NAN))));
+        assert!(!same_value(&Value::Double(Some(1.0)), &Value::Double(Some(2.0))));
+        assert!(same_value(&Value::Double(Some(1.5)), &Value::Double(Some(1.5))));
+        assert!(same_value(&Value::Double(None), &Value::Double(None)));
+        assert!(!same_value(&Value::Double(None), &Value::Double(Some(f64::NAN))));
+    }
 }
