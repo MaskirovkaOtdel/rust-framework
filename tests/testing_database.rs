@@ -288,3 +288,34 @@ async fn awaited_failures_name_the_line_that_made_the_assertion(app: Application
 
     Ok(())
 }
+
+#[laravel::test(app = sqlite)]
+async fn assertions_on_a_large_table_match_the_filtered_rows(app: Application) -> laravel::Result<()> {
+    statement("CREATE TABLE big_assertions (id BIGINT NOT NULL, status VARCHAR(255) NOT NULL, active BOOLEAN NOT NULL, failed_at TIMESTAMP NULL)".to_owned()).await?;
+    for id in 0..200 {
+        let status = if id == 137 { "failed" } else { "pending" };
+        let active = id % 2 == 0;
+        let failed_at = if id == 137 { "'2026-10-23 12:00:00'" } else { "NULL" };
+        statement(format!(
+            "INSERT INTO big_assertions VALUES ({id}, '{status}', {active}, {failed_at})"
+        ))
+        .await?;
+    }
+
+    // The string, boolean and null comparisons are pushed into the query's `WHERE`, so
+    // these read the matching rows instead of scanning all 200 in memory.
+    app.assert_database_has("big_assertions", json!({ "status": "failed", "active": false }))
+        .await;
+    app.assert_database_has("big_assertions", json!({ "status": "pending", "failed_at": null }))
+        .await;
+    app.assert_database_missing("big_assertions", json!({ "status": "failed", "failed_at": null }))
+        .await;
+    app.assert_database_missing("big_assertions", json!({ "status": "archived" }))
+        .await;
+    assert_eq!(
+        failure(app.assert_database_missing("big_assertions", json!({ "status": "pending" }))).await,
+        "expected the `big_assertions` table to have no row matching {\"status\":\"pending\"}, but it has 199 rows matching"
+    );
+
+    Ok(())
+}

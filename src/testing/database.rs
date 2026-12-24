@@ -254,6 +254,13 @@ impl DatabaseAssertion {
                 }
             }
             Expectation::Has(columns) => {
+                // The filtered probe stops at the first candidate, so a passing assertion
+                // costs O(matches) instead of reading the whole table; the unfiltered scan
+                // below runs only to describe a failure.
+                let probe = self.rows_matching(&connection, columns, Some(1), true).await;
+                if probe.iter().any(|row| matches_all(row, columns)) {
+                    return;
+                }
                 let mut found = self.rows(&connection, columns).await;
                 if !found.iter().any(|row| matches_all(row, columns)) {
                     found.sort_by_key(|row| std::cmp::Reverse(matching(row, columns)));
@@ -266,7 +273,9 @@ impl DatabaseAssertion {
                 }
             }
             Expectation::Missing(columns) => {
-                let found = self.rows(&connection, columns).await;
+                // Proving a negative only needs the candidate rows the pushed-down
+                // comparisons select, not the whole table.
+                let found = self.rows_matching(&connection, columns, None, true).await;
                 let matches = found.iter().filter(|row| matches_all(row, columns)).count();
                 if matches > 0 {
                     self.fail(format_args!(
@@ -290,6 +299,27 @@ impl DatabaseAssertion {
     }
 
     async fn rows(&self, connection: &Connection, columns: &Map<String, Value>) -> Vec<Row> {
+        // The failure-description scan stays unfiltered, so `closest` still sees every
+        // row exactly as before; only the probe and the missing check use the filtered
+        // variant below.
+        self.rows_matching(connection, columns, None, false).await
+    }
+
+    /// Read the rows that can match `columns`, pushing the comparisons the database can
+    /// decide into a `WHERE` so the scan costs O(matches) instead of O(table).
+    ///
+    /// Strings compare exactly as text, `null` as `IS NULL`, and booleans as the text the
+    /// driver writes for them; numbers and JSON values stay unfiltered, because their text
+    /// form varies (`19.99` against a stored `19.990`), and are matched in memory by the
+    /// caller exactly as before. `limit` caps the rows read, for callers that only need
+    /// the first match.
+    async fn rows_matching(
+        &self,
+        connection: &Connection,
+        columns: &Map<String, Value>,
+        limit: Option<u64>,
+        filtered: bool,
+    ) -> Vec<Row> {
         // The builder can't cast a column to text, so this select stays SQL...
         let driver = connection.driver();
         let text = match driver {
@@ -305,14 +335,39 @@ impl DatabaseAssertion {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let sql = format!("SELECT {selected} FROM {}", quote(driver, &self.table));
+        let mut predicates = Vec::new();
+        let mut bindings: Vec<String> = Vec::new();
+        for (column, expected) in columns {
+            if !filtered {
+                break;
+            }
+            let cast = format!("CAST({} AS {text})", quote(driver, column));
+            match expected {
+                Value::Null => predicates.push(format!("{cast} IS NULL")),
+                Value::String(value) => {
+                    bindings.push(value.clone());
+                    predicates.push(format!("{cast} = {}", placeholder(driver, bindings.len())));
+                }
+                Value::Bool(value) => {
+                    bindings.push(boolean_text(driver, *value).to_owned());
+                    predicates.push(format!("{cast} = {}", placeholder(driver, bindings.len())));
+                }
+                Value::Number(_) | Value::Array(_) | Value::Object(_) => {}
+            }
+        }
+        let mut sql = format!("SELECT {selected} FROM {}", quote(driver, &self.table));
+        if !predicates.is_empty() {
+            let _ = write!(sql, " WHERE {}", predicates.join(" AND "));
+        }
+        if let Some(limit) = limit {
+            let _ = write!(sql, " LIMIT {limit}");
+        }
 
-        let found = connection
-            .query(AssertSqlSafe(sql))
-            .use_write_connection()
-            .select()
-            .await
-            .unwrap_or_else(|error| self.unreadable(&error));
+        let mut query = connection.query(AssertSqlSafe(sql)).use_write_connection();
+        for binding in bindings {
+            query = query.bind(binding);
+        }
+        let found = query.select().await.unwrap_or_else(|error| self.unreadable(&error));
 
         found
             .iter()
@@ -396,6 +451,25 @@ fn equals(expected: &Value, actual: Option<&str>) -> bool {
         Value::Array(_) | Value::Object(_) => {
             serde_json::from_str::<Value>(actual).is_ok_and(|actual| actual == *expected)
         }
+    }
+}
+
+/// The placeholder for the `index`-th (1-based) bound value, in the driver's syntax.
+fn placeholder(driver: Driver, index: usize) -> String {
+    match driver {
+        Driver::Postgres => format!("${index}"),
+        Driver::MySql | Driver::MariaDb | Driver::Sqlite => "?".to_owned(),
+    }
+}
+
+/// The text a driver writes for a boolean, matching what the `CAST` in the select returns:
+/// Postgres writes `true`/`false`, the other drivers store booleans as `1`/`0`.
+fn boolean_text(driver: Driver, value: bool) -> &'static str {
+    match (driver, value) {
+        (Driver::Postgres, true) => "true",
+        (Driver::Postgres, false) => "false",
+        (_, true) => "1",
+        (_, false) => "0",
     }
 }
 
