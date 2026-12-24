@@ -72,6 +72,17 @@ impl Assets {
 
     fn respond(&self, request: &Request) -> Option<Response> {
         if !matches!(*request.method(), Method::GET | Method::HEAD) {
+            // A vendor asset path with another method is a 405, not the
+            // application fallback's business.
+            if request.uri().path().starts_with(PREFIX) {
+                return Some(
+                    Response::builder()
+                        .status(StatusCode::METHOD_NOT_ALLOWED)
+                        .header(header::ALLOW, "GET, HEAD")
+                        .body(Body::empty())
+                        .expect("a valid response"),
+                );
+            }
             return None;
         }
 
@@ -155,5 +166,31 @@ where
             Some(response) => Either::Left(ready(Ok(response))),
             None => Either::Right(self.fallback.call(request)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_get_vendor_requests_get_405_and_other_paths_fall_through() {
+        let assets = Assets::new(Vec::new(), false);
+
+        let post_vendor = Request::builder()
+            .method(Method::POST)
+            .uri("/vendor/inspire/app.css")
+            .body(Body::empty())
+            .unwrap();
+        let response = assets.respond(&post_vendor).expect("a 405 response");
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()[header::ALLOW], "GET, HEAD");
+
+        let post_other = Request::builder()
+            .method(Method::POST)
+            .uri("/login")
+            .body(Body::empty())
+            .unwrap();
+        assert!(assets.respond(&post_other).is_none());
     }
 }
