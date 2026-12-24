@@ -255,13 +255,40 @@ impl Payload {
 
         // The next link may need the same lock. If the cache is down, retry rather than lose the chain...
         self.release_unique().await?;
-        self.unique = None;
+        let released = self.unique.take();
 
-        self.in_context_with(context, async {
-            let context = Context::expect("a chained job");
-            chain.dispatch_next(&context, context.values(), self.batch).await
-        })
-        .await
+        let dispatched = self
+            .in_context_with(context, async {
+                let context = Context::expect("a chained job");
+                chain.dispatch_next(&context, context.values(), self.batch).await
+            })
+            .await;
+        if let Err(error) = dispatched {
+            // The lock is already given up, and this job will be retried and run
+            // again - so take the lock back first, or a fresh dispatch of the
+            // same unique job in the meantime acquires it and runs too, and
+            // the job ends up running twice. If another dispatch already holds
+            // it, that dispatch is the one the lock admits, and this job's
+            // retry is turned away when it tries to run...
+            if let Some(unique) = released {
+                self.reacquire_unique(unique).await;
+            }
+            return Err(error);
+        }
+
+        Ok(())
+    }
+
+    /// Take back a released unique lock, keeping the new owner on the payload
+    /// so the lock can be released again when the retried job finishes.
+    async fn reacquire_unique(&mut self, mut unique: Box<Unique>) {
+        let Ok(lock) = unique.lock(&self.job) else {
+            return;
+        };
+        if let Ok(true) = lock.acquire().await {
+            unique.owner = Some(lock.owner().to_owned());
+            self.unique = Some(unique);
+        }
     }
 
     pub(crate) async fn run_once(&mut self, connection: &str, queue: &str) -> Result<bool> {
