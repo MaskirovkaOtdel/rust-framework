@@ -195,7 +195,14 @@ pub fn verify(
     let signed = signed.join("&");
     let payload = payload(origin, path, Some(&signed));
 
-    if !keys(app).any(|key| hmac::verify(key, [&payload], signature)) {
+    // Try every key without an early exit, so the response time doesn't
+    // reveal which key in the rotation matched. Each comparison is itself
+    // constant-time (`hmac::verify`); combining with `|` keeps evaluating.
+    let mut matched = false;
+    for key in keys(app) {
+        matched |= hmac::verify(key, [&payload], signature);
+    }
+    if !matched {
         return Err(InvalidSignature::Incorrect);
     }
 
