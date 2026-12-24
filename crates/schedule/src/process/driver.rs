@@ -36,7 +36,7 @@ pub(super) async fn drive(
         input,
         ..
     } = invocation;
-    let mut child = ProcessGroup(child);
+    let mut child = ProcessGroup::new(child);
     let started = Instant::now();
     let deadline = timeout.and_then(|timeout| started.checked_add(timeout));
     let mut idle_deadline = idle_timeout.and_then(|timeout| started.checked_add(timeout));
@@ -163,14 +163,31 @@ async fn receive(controls: &mut Option<mpsc::UnboundedReceiver<Control>>) -> Opt
 
 /// A process leading its own process group, so signals reach everything it started.
 ///
+/// On Windows there is no process group to signal, so the process is assigned to a job object
+/// instead, and terminating the job reaches everything it started the same way.
+///
 /// Dropping it while the process runs kills the whole group. Once the process has exited and
 /// been reaped, programs it left running in the background are left alone.
-struct ProcessGroup(Child);
+struct ProcessGroup(Child, #[cfg(windows)] Option<Job>);
 
 impl ProcessGroup {
+    fn new(child: Child) -> Self {
+        #[cfg(windows)]
+        let job = Job::assign(&child);
+        Self(
+            child,
+            #[cfg(windows)]
+            job,
+        )
+    }
+
     fn kill(&mut self) {
         #[cfg(unix)]
         self.signal(libc::SIGKILL);
+        #[cfg(windows)]
+        if let Some(job) = &self.1 {
+            job.terminate();
+        }
         // Killing fails only when the process has already exited, which is fine...
         let _ = self.0.start_kill();
     }
@@ -191,6 +208,84 @@ impl ProcessGroup {
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         self.signal(libc::SIGKILL);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        // Like the Unix guard in `signal`, an unreaped process's ID is still its own: only
+        // terminate the job while the process hasn't been waited on, so programs it left
+        // running in the background are left alone once it has been reaped.
+        if self.0.id().is_some() {
+            if let Some(job) = &self.1 {
+                job.terminate();
+            }
+        }
+    }
+}
+
+/// A Windows job object holding one process and everything it starts.
+///
+/// Terminating the job terminates every process in it, which is the Windows counterpart of
+/// signalling a Unix process group. The job is deliberately *not* created with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: closing the handle must leave the processes alone
+/// once the leader has been reaped, so termination is always explicit (`kill`, or the
+/// `Drop` above while the leader is unreaped).
+#[cfg(windows)]
+struct Job(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: a job object handle is a kernel handle, safe to use from any thread; ownership is
+// unique to this value, which closes it on drop.
+#[cfg(windows)]
+unsafe impl Send for Job {}
+
+#[cfg(windows)]
+impl Job {
+    fn assign(child: &Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+        // SAFETY: both calls take plain handles/pointers; a null name creates an unnamed job.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        let job = Self(handle);
+        // SAFETY: `job` is a live job object and the child is a live process; its raw handle
+        // stays valid while the `Child` does, and the assignment copies no ownership.
+        let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) };
+        if assigned == 0 {
+            // SAFETY: `job` owns this handle and nothing else uses it.
+            unsafe { CloseHandle(job.0) };
+            std::mem::forget(job);
+            return None;
+        }
+
+        Some(job)
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+        // SAFETY: `self` owns a live job object handle for as long as it exists.
+        unsafe {
+            TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Job {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+
+        // SAFETY: `self` owns this handle uniquely and drops once.
+        unsafe {
+            CloseHandle(self.0);
+        }
     }
 }
 

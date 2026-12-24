@@ -173,6 +173,8 @@ Process::new(["bash", "import.sh"])
 
 On `ProcessTimedOut`, `error.result()` exposes the output captured before termination and `error.is_idle()` tells you whether the idle timeout triggered.
 
+Termination reaches everything the process started, not just the process itself: on Unix the whole process group is killed, and on Windows the job object the process was assigned to is terminated. That matters most for `Process::shell` on Windows, where the direct child is `cmd` and the program the script launched would otherwise be left running.
+
 <a name="environment-variables"></a>
 ### Environment variables
 
@@ -332,7 +334,7 @@ use laravel::console::Signal;
 server.signal(Signal::User2)?;
 ```
 
-Dropping a `RunningProcess` or cancelling an in-flight `run`, `wait`, or `stop` future (for example, when an HTTP client disconnects) automatically terminates the child process and, on Unix, its spawned process group.
+Dropping a `RunningProcess` or cancelling an in-flight `run`, `wait`, or `stop` future (for example, when an HTTP client disconnects) automatically terminates the child process and everything it started: its spawned process group on Unix, its job object on Windows.
 
 <a name="concurrent-processes"></a>
 ## Concurrent processes

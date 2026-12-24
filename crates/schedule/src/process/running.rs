@@ -18,8 +18,8 @@ use crate::Result;
 ///
 /// A background task reads the output as the process runs, so the process never blocks on a full
 /// pipe. Call [`wait`](Self::wait) to wait for the process to finish, or [`stop`](Self::stop) to
-/// stop it gracefully. Dropping the handle kills the process and, on Unix, every program it
-/// started.
+/// stop it gracefully. Dropping the handle kills the process and every program it started:
+/// on Unix through its process group, on Windows through the job object it was assigned to.
 ///
 /// ```no_run
 /// use laravel::process::Process;
