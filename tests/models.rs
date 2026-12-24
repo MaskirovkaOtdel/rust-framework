@@ -369,6 +369,44 @@ fn at(time: &str) -> Timestamp {
 }
 
 #[tokio::test]
+async fn sole_still_detects_several_rows_when_the_query_already_limits() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        create_tables().await?;
+        create!(User {
+            ..register("Taylor", "taylor@laravel.com")
+        })
+        .await?;
+        create!(User {
+            ..register("Taylor", "taylor2@laravel.com")
+        })
+        .await?;
+
+        // Two rows match: a pre-existing limit(1) must not hide the second one.
+        let several = User::query()
+            .filter(User::name.eq("Taylor"))
+            .limit(1)
+            .sole()
+            .await
+            .unwrap_err();
+        assert!(several.is::<db::MultipleRecordsFound>(), "{several}");
+
+        // And limit(0) must not turn two matches into "no query results".
+        let several = User::query()
+            .filter(User::name.eq("Taylor"))
+            .limit(0)
+            .sole()
+            .await
+            .unwrap_err();
+        assert!(several.is::<db::MultipleRecordsFound>(), "{several}");
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn create_returns_the_stored_row_with_its_key_timestamps_and_defaults() -> laravel::Result<()> {
     let app = app();
     app.travel_to(at("2026-11-03T09:00:00Z"));

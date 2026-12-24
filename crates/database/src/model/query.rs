@@ -502,8 +502,11 @@ impl<M: Model> Builder<M> {
         let query = self.clone();
         async move {
             let mut prepared = prepared_rows(&query, location)?;
-            let limit = prepared.rows.select.limit.map_or(2, |existing| existing.min(2));
-            prepared.rows.select.limit = Some(limit);
+            // Always fetch two rows, even when the query already limits to fewer:
+            // with a pre-existing `limit(1)` the second matching row was never read,
+            // so several matches silently returned an arbitrary one instead of
+            // failing, and `limit(0)` reported no match whatever the table held.
+            prepared.rows.select.limit = Some(2);
             let (mut rows, reader) = prepared.rows.rows().await?;
             match (rows.pop(), rows.is_empty()) {
                 (Some(row), true) => {
