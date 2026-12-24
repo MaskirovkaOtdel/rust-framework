@@ -704,11 +704,22 @@ fn is_read_only(value: &Value) -> bool {
 
 /// Whether a command only reads, so it can run again whether or not it ran the first time.
 fn is_read(cmd: &Cmd) -> bool {
-    let Some(Arg::Simple(name)) = cmd.args_iter().next() else {
+    let mut args = cmd.args_iter();
+    let Some(Arg::Simple(name)) = args.next() else {
         return false;
     };
+    if !READS.iter().any(|read| name.eq_ignore_ascii_case(read.as_bytes())) {
+        return false;
+    }
 
-    READS.iter().any(|read| name.eq_ignore_ascii_case(read.as_bytes()))
+    // `ZRANGE ... STORE dest` and `GEOSEARCH ... STORE dest` write the result to a key,
+    // despite their read-shaped names: replaying one after a drop could re-run the write
+    // against source data that changed since the first attempt.
+    if name.eq_ignore_ascii_case(b"zrange") || name.eq_ignore_ascii_case(b"geosearch") {
+        return !args.any(|arg| matches!(arg, Arg::Simple(value) if value.eq_ignore_ascii_case(b"STORE")));
+    }
+
+    true
 }
 
 const READS: &[&str] = &[
@@ -716,6 +727,7 @@ const READS: &[&str] = &[
     "bitpos",
     "dbsize",
     "dump",
+    "expiretime",
     "exists",
     "geodist",
     "geohash",
@@ -726,6 +738,7 @@ const READS: &[&str] = &[
     "getrange",
     "hexists",
     "hget",
+    "hscan",
     "hgetall",
     "hkeys",
     "hlen",
@@ -738,9 +751,12 @@ const READS: &[&str] = &[
     "lpos",
     "lrange",
     "mget",
+    "object",
     "ping",
     "pttl",
     "randomkey",
+    "sscan",
+    "scan",
     "scard",
     "sdiff",
     "sinter",
@@ -755,6 +771,7 @@ const READS: &[&str] = &[
     "type",
     "xinfo",
     "xlen",
+    "xread",
     "xpending",
     "xrange",
     "xrevrange",
@@ -762,9 +779,11 @@ const READS: &[&str] = &[
     "zcount",
     "zlexcount",
     "zmscore",
+    "zrangebyscore",
     "zrange",
     "zrank",
     "zrevrank",
+    "zscan",
     "zscore",
 ];
 
@@ -778,6 +797,37 @@ mod tests {
         assert!(is_read(::redis::cmd("hgetall").arg("user:1")));
 
         assert!(!is_read(::redis::cmd("SET").arg("name").arg("Taylor")));
+        // The STORE forms of ZRANGE/GEOSEARCH write a destination key, so a dropped
+        // connection must not replay them as if they were reads.
+        assert!(is_read(::redis::cmd("ZRANGE").arg("scores").arg(0).arg(-1)));
+        assert!(!is_read(
+            ::redis::cmd("ZRANGE")
+                .arg("scores")
+                .arg(0)
+                .arg(-1)
+                .arg("STORE")
+                .arg("copy")
+        ));
+        assert!(!is_read(
+            ::redis::cmd("geosearch")
+                .arg("places")
+                .arg("FROMLONLAT")
+                .arg(0)
+                .arg(0)
+                .arg("BYRADIUS")
+                .arg(1)
+                .arg("km")
+                .arg("store")
+                .arg("copy")
+        ));
+        // Pure reads that were missing from the list are replayable too.
+        assert!(is_read(::redis::cmd("SCAN").arg(0)));
+        assert!(is_read(::redis::cmd("HSCAN").arg("user:1").arg(0)));
+        assert!(is_read(::redis::cmd("ZSCAN").arg("scores").arg(0)));
+        assert!(is_read(::redis::cmd("ZRANGEBYSCORE").arg("scores").arg(0).arg(10)));
+        assert!(is_read(::redis::cmd("EXPIRETIME").arg("name")));
+        assert!(is_read(::redis::cmd("OBJECT").arg("ENCODING").arg("name")));
+        assert!(is_read(::redis::cmd("XREAD").arg("STREAMS").arg("events").arg(0)));
         assert!(!is_read(::redis::cmd("INCR").arg("visits")));
         assert!(!is_read(::redis::cmd("EVALSHA").arg("abc").arg(0)));
     }
