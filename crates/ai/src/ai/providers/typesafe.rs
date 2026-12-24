@@ -259,7 +259,7 @@ fn parse_answers(questions: &[(String, Question)], payload: &Value) -> Result<Cl
             .ok_or_else(|| format!("classification response missing answer for question `{key}`"))?;
         let answer = match question {
             Question::Boolean { .. } => parse_boolean_answer(key, raw)?,
-            Question::Choice { .. } => parse_choice_answer(key, raw)?,
+            Question::Choice { options, .. } => parse_choice_answer(key, raw, options)?,
             Question::Score { levels, .. } => parse_score_answer(key, levels, raw)?,
         };
         parsed.insert(key.clone(), answer);
@@ -281,7 +281,11 @@ fn parse_boolean_answer(key: &str, raw: &Value) -> Result<ClassificationAnswer, 
     )))
 }
 
-fn parse_choice_answer(key: &str, raw: &Value) -> Result<ClassificationAnswer, String> {
+fn parse_choice_answer(
+    key: &str,
+    raw: &Value,
+    options: &[crate::ai::classification::ChoiceOption],
+) -> Result<ClassificationAnswer, String> {
     let choice = raw
         .get("choice")
         .or_else(|| raw.get("value"))
@@ -289,21 +293,41 @@ fn parse_choice_answer(key: &str, raw: &Value) -> Result<ClassificationAnswer, S
         .ok_or_else(|| format!("choice answer `{key}` missing string `choice` field"))?
         .to_owned();
 
-    let mut probabilities = BTreeMap::new();
+    let allowed: Vec<&str> = options.iter().map(|option| option.key.as_str()).collect();
+    if !allowed.contains(&choice.as_str()) {
+        return Err(format!(
+            "choice answer `{key}` chose `{choice}`, which is not one of the allowed options"
+        ));
+    }
+
+    // Keep only allowed keys, clamp into range, fill missing keys with 0, then
+    // normalize so the distribution sums to 1, as `ChoiceAnswer` documents.
+    let mut probabilities: BTreeMap<String, f64> = allowed.iter().map(|key| ((*key).to_owned(), 0.0)).collect();
     if let Some(obj) = raw.get("probabilities").and_then(Value::as_object) {
         for (option, value) in obj {
-            if let Some(p) = value.as_f64() {
-                probabilities.insert(option.clone(), p);
+            if let (Some(slot), Some(p)) = (probabilities.get_mut(option), value.as_f64()) {
+                *slot = if p.is_finite() { p.max(0.0) } else { 0.0 };
             }
         }
     }
+    if probabilities.values().sum::<f64>() == 0.0
+        && let Some(p) = raw.get("probability").and_then(Value::as_f64).filter(|p| p.is_finite())
+    {
+        probabilities.insert(choice.clone(), p.clamp(0.0, 1.0));
+    }
+    let sum: f64 = probabilities.values().sum();
+    if sum > 0.0 {
+        for value in probabilities.values_mut() {
+            *value /= sum;
+        }
+    }
 
-    let probability = probabilities
-        .get(&choice)
-        .copied()
-        .or_else(|| raw.get("probability").and_then(Value::as_f64))
-        .unwrap_or(0.0);
-    let confidence = raw.get("confidence").and_then(Value::as_f64).unwrap_or(probability);
+    let probability = probabilities.get(&choice).copied().unwrap_or(0.0);
+    let confidence = raw
+        .get("confidence")
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite())
+        .map_or(probability, |c| c.clamp(0.0, 1.0));
 
     Ok(ClassificationAnswer::Choice(ChoiceAnswer {
         choice,
@@ -387,4 +411,43 @@ fn parse_indexed_string_list(value: Option<&Value>, requested_levels: &[String])
         }
     }
     requested_levels.to_vec()
+}
+
+#[cfg(test)]
+mod d28_tests {
+    use super::parse_classification_response;
+    use crate::ai::classification::{ClassificationAnswer, Question};
+    use serde_json::json;
+
+    fn questions() -> Vec<(String, Question)> {
+        vec![(
+            "q".to_owned(),
+            Question::Choice {
+                instructions: "pick".to_owned(),
+                options: vec![
+                    crate::ai::classification::ChoiceOption::new("a"),
+                    crate::ai::classification::ChoiceOption::new("b"),
+                ],
+            },
+        )]
+    }
+
+    #[test]
+    fn choice_answer_rejects_unknown_choice() {
+        let payload = json!({"answers": {"q": {"choice": "bogus", "probabilities": {"bogus": 0.9}}}});
+        assert!(parse_classification_response("test", "m", &questions(), &payload).is_err());
+    }
+
+    #[test]
+    fn choice_answer_normalizes_and_filters_probabilities() {
+        let payload = json!({"answers": {"q": {"choice": "a", "probabilities": {"a": 3.0, "b": 1.0, "bogus": 9.0}}}});
+        let resp = parse_classification_response("test", "m", &questions(), &payload).unwrap();
+        let ClassificationAnswer::Choice(answer) = resp.answers.get("q").expect("answer for q") else {
+            panic!("expected choice")
+        };
+        assert!((answer.probabilities["a"] - 0.75).abs() < 1e-9);
+        assert!((answer.probabilities["b"] - 0.25).abs() < 1e-9);
+        assert!(!answer.probabilities.contains_key("bogus"));
+        assert!((answer.probability - 0.75).abs() < 1e-9);
+    }
 }
