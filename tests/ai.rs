@@ -5913,6 +5913,27 @@ async fn classification_tier_a_b_and_fakes() {
 }
 
 #[tokio::test]
+async fn classification_rejects_duplicate_question_keys() {
+    let app = test_app();
+    app.scope(async || {
+        let _fake = ai::fake_classification();
+
+        // Two questions under one key used to pass validation; the wire map and the
+        // answers map kept only the last one, silently dropping the other question.
+        let error = ai::classify("App crashes on login")
+            .boolean("team", "Is this for the technical team?")
+            .choice("team", "Which team should handle this?", ["billing", "technical"])
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("`team` is used more than once"),
+            "unexpected error: {error}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn classification_tier_c_derive_choice_and_classify() {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, ai::Choice)]
     enum Department {

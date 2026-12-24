@@ -1432,9 +1432,15 @@ fn validate_questions(questions: &[(String, Question)]) -> Result<()> {
         ));
     }
 
+    let mut seen = std::collections::HashSet::new();
     for (key, question) in questions {
         if key.trim().is_empty() {
             return Err(Error::msg("classification question keys must not be empty"));
+        }
+        if !seen.insert(key) {
+            return Err(Error::msg(format!(
+                "classification question key `{key}` is used more than once; each question needs its own key"
+            )));
         }
         match question {
             Question::Boolean { instructions, .. } => {
