@@ -153,6 +153,9 @@ impl Engine for Turbopuffer {
         // empty, and still counts them...
         let mut raw = json!({ "rows": [] });
         let mut keys: Vec<Json> = Vec::new();
+        // How many rows the ANN query itself returned, before the page is cut from them.
+        // When it returns fewer than the window asked for, that is the whole result set.
+        let mut ann_rows: Option<u64> = None;
         if offset < MAX_WINDOW && semantic {
             // A semantic or hybrid query has no offset, so it reads the matches up to the end of...
             // the page and keeps the page...
@@ -167,6 +170,7 @@ impl Engine for Turbopuffer {
             } else {
                 &found["results"][0]["rows"]
             };
+            ann_rows = Some(ids(rows).len() as u64);
             keys = ids(rows)
                 .into_iter()
                 .take(usize::try_from(end).unwrap_or(usize::MAX))
@@ -224,10 +228,20 @@ impl Engine for Turbopuffer {
             body["filters"] = filter;
         }
         let counted = self.query(index, body).await?;
-        let total = counted
+        let counted = counted
             .and_then(|counted| counted["aggregations"]["count"].as_u64())
             .unwrap_or_default()
             .min(MAX_WINDOW);
+        // For a semantic or hybrid search the aggregation counts every row passing the
+        // filters in the namespace, which is not the ANN result set `paginate` promises
+        // pages over: rows near the end of that count can come back empty. When the ANN
+        // query returned fewer rows than the window asked for, it returned its whole
+        // result set, so that count is the exact total. (When the window came back full
+        // the result set may run past it, and the namespace count stays as the estimate.)
+        let total = match (semantic, ann_rows) {
+            (true, Some(rows)) if rows < (offset + limit).min(MAX_WINDOW) => rows,
+            _ => counted,
+        };
 
         Ok(Hits::new(keys, total).raw(raw))
     }

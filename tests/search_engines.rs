@@ -2884,3 +2884,38 @@ mod live {
         }
     }
 }
+
+#[tokio::test]
+async fn turbopuffer_semantic_paginate_counts_the_ann_result_set_not_the_whole_namespace() {
+    let directory = crate::support::TempDir::new("search-turbopuffer-semantic");
+    let mut settings = turbopuffer_settings();
+    settings.embedding_model = Some("test-embedding-model".into());
+    let app = app(&directory, EngineConfig::Turbopuffer(settings)).await;
+    app.scope(async || -> laravel::Result<()> {
+        let _http = client::fake()
+            .with(
+                "gcp-us-central1.turbopuffer.com/v2/namespaces/articles/query",
+                |request: &Request| {
+                    if request.json::<Value>().unwrap().get("aggregate_by").is_some() {
+                        // Nine rows pass the (empty) filter set in the namespace...
+                        json!({ "aggregations": { "count": 9 } })
+                    } else {
+                        // ...but the ANN query itself only has two neighbours to give.
+                        json!({ "rows": [{ "id": 1 }, { "id": 2 }] })
+                    }
+                },
+            )
+            .with("*", json!({ "status": "OK" }))
+            .prevent_stray_requests();
+
+        let page = Article::search("rust").semantic().paginate(10).await?;
+        assert_eq!(titles(page.items()), ["Rust for web developers", "Go concurrency"]);
+        // Before the fix the total was the namespace-wide count (9), promising pages
+        // that come back empty; the ANN result set is the two rows it returned.
+        assert_eq!(page.total(), 2);
+
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
