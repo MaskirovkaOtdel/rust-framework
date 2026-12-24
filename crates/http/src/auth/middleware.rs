@@ -10,7 +10,7 @@ use http::{Method, StatusCode};
 use super::{Auth, AuthCache, Authenticatable, INTENDED, Registry, RequestGuard, RequestUser};
 use crate::context::{Context, Internals};
 use crate::cookie::EncryptCookies;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorInternals as _, Result};
 use crate::http::{ChainLayer, Middleware, MiddlewareConfig, MiddlewareGroup, Next, Redirect, Request, Response};
 use crate::routing::url::route_to;
 use crate::session::{PreventRequestForgery, StartSession};
@@ -72,13 +72,14 @@ impl Middleware for StatefulApi {
 }
 
 /// Middleware that requires an authenticated user. When you enable personal access tokens in
-/// `with_auth`, it accepts bearer tokens on `api` routes and sends a `WWW-Authenticate: Bearer`
-/// challenge to guests. If the client sent a rejected bearer token, the challenge includes
-/// `error="invalid_token"`.
+/// `with_auth`, it accepts bearer tokens on `api` routes, and on routes that have neither a group nor
+/// a session. There it answers guests with a `401` and a `WWW-Authenticate: Bearer` challenge. If the
+/// client sent a rejected bearer token, the challenge includes `error="invalid_token"`.
 ///
-/// It sends a guest to the handler marked [`#[laravel::auth::page(login)]`](macro@super::page). For a `GET`
-/// request, the session remembers the page for [`Redirect::intended`]. A request that expects
-/// JSON, or any request in an application without a login page, gets a `401` instead.
+/// On other routes, it sends a guest to the handler marked
+/// [`#[laravel::auth::page(login)]`](macro@super::page). For a `GET` request, the session remembers
+/// the page for [`Redirect::intended`]. A request that expects JSON, or any request in an
+/// application without a login page, gets a `401` instead.
 ///
 /// ```no_run
 /// # use laravel::routing::Router;
@@ -120,20 +121,18 @@ pub fn unauthenticated() -> Error {
 /// A request guard supplies its own challenge, even when the application also accepts personal access tokens.
 #[track_caller]
 pub(super) fn reject_guest(parts: &Parts) -> Error {
-    #[cfg(feature = "database")]
+    reject_guest_for_scopes(parts, &[])
+}
+
+#[track_caller]
+pub(super) fn reject_guest_for_scopes(parts: &Parts, scopes: &[String]) -> Error {
     if parts.extensions.get::<super::ErasedGuestUser>().is_none()
         && built_registry(parts).is_some_and(|registry| registry.accepts_tokens(&parts.extensions))
     {
-        let challenge = match crate::http::request::bearer_token(&parts.headers) {
-            Some(_) => r#"Bearer error="invalid_token""#,
-            None => "Bearer",
-        };
+        let error = crate::http::request::bearer_token(&parts.headers).map(|_| "invalid_token");
 
-        return unauthenticated().with_header(http::header::WWW_AUTHENTICATE, challenge);
+        return unauthenticated().with_header(http::header::WWW_AUTHENTICATE, super::tokens::challenge(error, scopes));
     }
-
-    #[cfg(not(feature = "database"))]
-    let _ = parts;
 
     unauthenticated()
 }
@@ -166,7 +165,10 @@ pub(crate) fn redirect_guest(
     _status: StatusCode,
 ) -> Option<axum::response::Response> {
     error.downcast_ref::<Unauthenticated>()?;
-    if request.expects_json() {
+    let challenged = error
+        .headers()
+        .is_some_and(|headers| headers.contains_key(http::header::WWW_AUTHENTICATE));
+    if challenged || request.expects_json() {
         return None;
     }
     let login = built_registry(request.parts())?.pages.login?;
@@ -456,6 +458,8 @@ impl<G: RequestGuard> Middleware for AuthenticateVia<G> {
             .extension::<RequestUser<G::User>>()
             .is_some_and(|user| user.acting_as)
         {
+            request.extensions_mut().remove::<super::Scopes>();
+
             match self.authenticate(&mut request).await? {
                 Some(user) => {
                     forget_cached::<G::User>(&request);
@@ -534,11 +538,18 @@ pub struct RequireVerifiedEmail;
 impl Middleware for RequireVerifiedEmail {
     async fn handle(&self, request: Request, next: Next) -> Result<Response> {
         let registry = registry(&request).await?;
+        let custom_guard = request
+            .extension::<super::ErasedRequestUser>()
+            .is_some_and(|user| !user.acting_as);
+        let token_route = !custom_guard && registry.accepts_tokens(&request.parts().extensions);
 
         let notice = match registry.guard()?.email_verified(&request).await? {
             Some(true) => return Ok(next.run(request).await),
             None => return Err(reject_guest(request.parts())),
-            Some(false) => registry.pages.verification_notice.filter(|_| !request.expects_json()),
+            Some(false) => registry
+                .pages
+                .verification_notice
+                .filter(|_| !token_route && !request.expects_json()),
         };
         let Some(notice) = notice else {
             return Err(crate::abort_with(403, "Your email address is not verified."));

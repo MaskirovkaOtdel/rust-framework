@@ -230,7 +230,9 @@ route.middleware(Authenticate).group(|route| {
 });
 ```
 
-If the token lacks a required scope, Laravel returns a `403` response. You may also check an individual scope directly on the authenticated user with `user.token_can(...)` (or on `Auth<User>` with `auth.token_can(...)`), and inspect the current token with `auth.token()`:
+If the token lacks a required scope, Laravel returns a `403` response whose `WWW-Authenticate` header tells the client which scopes the route needs, such as `Bearer error="insufficient_scope", scope="orders:read"`.
+
+You may also check an individual scope directly on the authenticated user with `user.token_can(...)` (or on `Auth<User>` with `auth.token_can(...)`), and inspect the current token with `auth.token()`:
 
 ```rust
 if user.token_can("orders:create") {

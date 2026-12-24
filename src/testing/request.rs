@@ -411,10 +411,9 @@ impl TestRequest {
     /// # Panics
     ///
     /// Panics if you haven't called `acting_as` on this request.
-    #[cfg(feature = "database")]
     #[track_caller]
     pub fn with_scopes(mut self, scopes: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
-        crate::auth::PresetScopes::set(&mut self.extensions, scopes);
+        crate::auth::limit_scopes(&mut self.extensions, scopes);
         self
     }
 

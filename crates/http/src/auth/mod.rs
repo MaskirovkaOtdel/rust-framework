@@ -7,7 +7,6 @@ pub mod pages;
 mod policy;
 mod redirect;
 mod request;
-#[cfg(feature = "database")]
 mod tokens;
 mod verification;
 
@@ -39,11 +38,14 @@ pub use self::pages::Pages;
 #[doc(hidden)]
 pub use self::pages::{__Page, __PageKind};
 pub use self::policy::{Ability, Access, Authorizable, Decision};
+#[doc(hidden)]
+pub use self::tokens::limit_scopes;
 #[cfg(feature = "database")]
 #[doc(hidden)]
-pub use self::tokens::{Credential, PresetScopes, TokenInsert, TokenStore};
+pub use self::tokens::{Credential, TokenInsert, TokenStore};
 #[cfg(feature = "database")]
-pub use self::tokens::{NewAccessToken, PendingAccessToken, PersonalAccessToken, RequireScopes, Scopes, TokenConfig};
+pub use self::tokens::{NewAccessToken, PendingAccessToken, PersonalAccessToken, TokenConfig};
+pub use self::tokens::{RequireScopes, Scopes};
 #[doc(hidden)]
 pub use self::verification::__VerifiedUser;
 #[doc(hidden)]
@@ -604,8 +606,9 @@ pub trait RequestGuard: Send + Sync + 'static {
 
     /// The user the request authenticates as, or `None` when it doesn't authenticate anyone.
     ///
-    /// Add verified credentials such as token scopes to [`Request::extensions_mut`] only when
-    /// returning `Some`. A fallback guard may authenticate a different user after `None`.
+    /// Attach verified credential data (such as an API key record or claims) to
+    /// [`Request::extensions_mut`] only when returning `Some`. A fallback guard may authenticate a
+    /// different user after `None`.
     ///
     /// # Errors
     ///
@@ -657,8 +660,9 @@ impl AuthConfig {
         self
     }
 
-    /// Accept personal access tokens for the session guard's users on routes in the `api` group.
-    /// Call [`TokenConfig::prefix`] on the returned settings to give new tokens a recognizable prefix.
+    /// Accept personal access tokens for the session guard's users on routes in the `api` group, and
+    /// on routes that have neither a group nor a session. Call [`TokenConfig::prefix`] on the
+    /// returned settings to give new tokens a recognizable prefix.
     #[cfg(feature = "database")]
     pub fn tokens(&mut self) -> &mut TokenConfig {
         self.tokens.get_or_insert_with(TokenConfig::default)
@@ -822,30 +826,32 @@ impl Registry {
         Ok(config)
     }
 
-    #[cfg(feature = "database")]
     fn accepts_tokens(&self, extensions: &http::Extensions) -> bool {
-        use crate::routing::{CurrentRoute, Group};
-        if self.tokens.is_none() {
-            return false;
+        #[cfg(not(feature = "database"))]
+        {
+            let _ = extensions;
+            false
         }
-        let group = extensions
-            .get::<CurrentRoute>()
-            .and_then(CurrentRoute::group)
-            .or_else(|| {
+        #[cfg(feature = "database")]
+        {
+            use crate::routing::{CurrentRoute, Group};
+            if self.tokens.is_none() || extensions.get::<crate::session::Session>().is_some() {
+                return false;
+            }
+            let group = extensions.get::<CurrentRoute>().map(CurrentRoute::group).or_else(|| {
                 crate::context::Context::with_current(|context| {
-                    context
-                        .request()?
-                        .current_route()?
-                        .downcast_ref::<CurrentRoute>()?
-                        .group()
+                    let route = context.request()?.current_route()?;
+                    Some(route.downcast_ref::<CurrentRoute>()?.group())
                 })
                 .flatten()
             });
-        group == Some(Group::Api)
+            // Global middleware run before the route is known, and a user they load from a token would...
+            // stay logged in on a `web` route...
+            matches!(group, Some(Some(Group::Api) | None))
+        }
     }
 
     fn request_guard(&self, request: &Request) -> Option<&Arc<dyn ErasedGuard>> {
-        #[cfg(feature = "database")]
         if self.accepts_tokens(&request.parts().extensions) {
             return self.guard.as_ref();
         }
@@ -908,7 +914,6 @@ pub(crate) trait ErasedGuard: Any + Send + Sync {
     /// Whether the request's user is logged in, after logging them in from a remember cookie.
     fn authenticated<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, Result<bool>>;
 
-    #[cfg(feature = "database")]
     fn scopes<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, Result<Option<Scopes>>>;
 
     /// The name of the guard's user type.

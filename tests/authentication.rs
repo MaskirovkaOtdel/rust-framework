@@ -586,6 +586,27 @@ async fn log_in(app: &Application, password: &str, remember: bool) -> TestRespon
         .await
 }
 
+#[cfg(feature = "database")]
+#[tokio::test]
+async fn a_route_that_accepts_only_tokens_challenges_guests_instead_of_opening_the_login_page() {
+    let app = configure(&Arc::default())
+        .with_auth(|auth, _| {
+            auth.tokens();
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.get("/events", || async { "events" }).middleware(Authenticate);
+            });
+        })
+        .create();
+
+    app.get("/events")
+        .header("accept", "text/event-stream")
+        .await
+        .assert_unauthorized()
+        .assert_header("www-authenticate", "Bearer");
+}
+
 #[tokio::test]
 async fn responses_assert_who_the_session_logged_in() {
     let (app, users) = with_taylor().await;
