@@ -243,7 +243,27 @@ impl<W: Workflow, S> PendingStart<W, S> {
             let (connection, queue) = (run.connection.clone(), run.queue.clone());
             match store.create(run).await? {
                 Created::Saved => {}
-                Created::Existing(existing) => return Ok(Some(existing)),
+                Created::Existing(existing) => {
+                    // A duplicate start can find the existing run still pending
+                    // and never scheduled - its first start's create failed
+                    // partway, or its advance was lost - so schedule it here
+                    // too. Advancing is idempotent: the store's lease decides
+                    // which advance actually runs it...
+                    if let Ok(Some(existing_run)) = store.find(existing).await
+                        && existing_run.status == crate::workflow::Status::Pending
+                    {
+                        let (connection, queue) = (existing_run.connection.clone(), existing_run.queue.clone());
+                        advance::schedule(
+                            existing,
+                            W::NAME,
+                            &connection,
+                            &queue,
+                            existing_run.wake_at.or(Some(wake_at)),
+                        )
+                        .await?;
+                    }
+                    return Ok(Some(existing));
+                }
                 Created::Taken { token, owner } => {
                     return Err(crate::error::fail(format!(
                         "the workflow `{}` can't claim the token `{token}`, which the unfinished run `{owner}` owns",

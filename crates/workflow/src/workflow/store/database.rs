@@ -318,8 +318,9 @@ impl DatabaseStore {
     }
 }
 
-impl Store for DatabaseStore {
-    async fn create(&self, run: NewRun) -> Result<Created> {
+impl DatabaseStore {
+    /// The body of [`Store::create`], run inside its transaction.
+    async fn create_run(&self, run: NewRun) -> Result<Created> {
         let unique = run.unique.clone();
         let tokens = run.tokens.clone();
         let run = RunRecord::new(run);
@@ -384,6 +385,19 @@ impl Store for DatabaseStore {
         self.write_attributes(&key, &run.attributes).await?;
 
         Ok(Created::Saved)
+    }
+}
+
+impl Store for DatabaseStore {
+    async fn create(&self, run: NewRun) -> Result<Created> {
+        // One transaction for the whole create: the run row, its token claims
+        // and its attributes land together or not at all. Creating them
+        // statement by statement left a run behind - holding its tokens,
+        // never scheduled, its start reported as failed - whenever a later
+        // statement failed...
+        self.connection()?
+            .transaction(async |_| self.create_run(run).await)
+            .await
     }
 
     async fn claim(&self, id: RunId, lease: Duration) -> Result<Claim> {
