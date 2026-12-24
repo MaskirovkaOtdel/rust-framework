@@ -225,26 +225,43 @@ impl Meilisearch {
     /// Wait for the task `uid`, which does `what`, to finish. Another process creating the index
     /// first counts as created.
     async fn finished(&self, uid: &Json, what: &str) -> Result<()> {
+        let started = std::time::Instant::now();
         loop {
+            // A task that stays queued or processing forever (a stalled Meilisearch, a
+            // dropped task) must not hang `search:index` or a deploy with it: give up
+            // once the wait runs past the limit, naming the task.
+            if started.elapsed() > TASK_WAIT_LIMIT {
+                return Err(crate::error::fail(format!(
+                    "Meilisearch didn't {what}: task {uid} was still not finished after {} seconds",
+                    TASK_WAIT_LIMIT.as_secs()
+                )));
+            }
             let request = client::get(self.url(&format!("/tasks/{uid}")));
             let task: Json = successful(self.request(request).send().await)?.json()?;
-            match task["status"].as_str() {
-                Some("succeeded") => return Ok(()),
-                Some("failed" | "canceled") if task["error"]["code"] == "index_already_exists" => return Ok(()),
-                Some(status @ ("failed" | "canceled")) => {
-                    return Err(crate::error::fail(format!(
-                        "Meilisearch didn't {what}: {}",
-                        task["error"]["message"].as_str().unwrap_or(status)
-                    )));
-                }
-                Some("enqueued" | "processing") => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
-                _ => {
-                    return Err(crate::error::fail(format!(
-                        "Meilisearch's answer to `GET /tasks/{uid}` isn't a task: {task}"
-                    )));
-                }
+            match task_outcome(&task, uid, what) {
+                Some(outcome) => return outcome,
+                None => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
             }
         }
+    }
+}
+
+/// How long index sync waits for one Meilisearch task before giving up on it.
+const TASK_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_mins(5);
+
+/// The outcome of a Meilisearch task, or `None` while it is still enqueued or processing.
+fn task_outcome(task: &Json, uid: &Json, what: &str) -> Option<Result<()>> {
+    match task["status"].as_str() {
+        Some("succeeded") => Some(Ok(())),
+        Some("failed" | "canceled") if task["error"]["code"] == "index_already_exists" => Some(Ok(())),
+        Some(status @ ("failed" | "canceled")) => Some(Err(crate::error::fail(format!(
+            "Meilisearch didn't {what}: {}",
+            task["error"]["message"].as_str().unwrap_or(status)
+        )))),
+        Some("enqueued" | "processing") => None,
+        _ => Some(Err(crate::error::fail(format!(
+            "Meilisearch's answer to `GET /tasks/{uid}` isn't a task: {task}"
+        )))),
     }
 }
 
@@ -351,5 +368,45 @@ fn value(value: &Json) -> String {
     match value {
         Json::String(text) => format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_enqueued_and_processing_tasks_keep_waiting() {
+        let uid = json!(7);
+        assert!(task_outcome(&json!({ "status": "enqueued" }), &uid, "create the index").is_none());
+        assert!(task_outcome(&json!({ "status": "processing" }), &uid, "create the index").is_none());
+        assert!(
+            task_outcome(&json!({ "status": "succeeded" }), &uid, "create the index")
+                .unwrap()
+                .is_ok()
+        );
+        assert!(
+            task_outcome(
+                &json!({ "status": "failed", "error": { "code": "index_already_exists", "message": "exists" } }),
+                &uid,
+                "create the index"
+            )
+            .unwrap()
+            .is_ok()
+        );
+        assert!(
+            task_outcome(
+                &json!({ "status": "failed", "error": { "code": "other", "message": "boom" } }),
+                &uid,
+                "create the index"
+            )
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            task_outcome(&json!({ "status": "mystery" }), &uid, "create the index")
+                .unwrap()
+                .is_err()
+        );
     }
 }
