@@ -7,7 +7,7 @@ use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
 use super::{
-    image_mime_for_format, map_http_error, map_laravel_cloud_http_error, parse_openai_audio_response,
+    TimeLimit, image_mime_for_format, map_http_error, map_laravel_cloud_http_error, parse_openai_audio_response,
     parse_openai_embeddings_response, parse_openai_image_response, parse_openai_transcription_response,
     push_form_value, redact_api_key, require_text_embedding_inputs,
 };
@@ -122,7 +122,7 @@ impl OpenAiProvider {
             req = req.header(name, value);
         }
         if let Some(timeout) = request.timeout {
-            req = req.total_timeout(timeout);
+            req = req.time_limit(timeout);
         }
 
         let response = req.await?;
@@ -239,7 +239,7 @@ impl OpenAiProvider {
         }
         req = req.json(body);
         if let Some(timeout) = request.timeout {
-            req = req.total_timeout(timeout);
+            req = req.time_limit(timeout);
         }
         Ok(req)
     }
@@ -301,13 +301,13 @@ impl OpenAiProvider {
                     &request.headers,
                 )
                 .json(Value::Object(body))
-                .total_timeout(request.timeout);
+                .time_limit(request.timeout);
             req.await?
         } else {
             let field = if is_gpt_image { "image[]" } else { "image" };
             let mut req = self
                 .apply_auth_headers(client::post(format!("{base}/images/edits")), api_key, &request.headers)
-                .total_timeout(request.timeout);
+                .time_limit(request.timeout);
 
             for attachment in &request.attachments {
                 let bytes = attachment.raw_bytes()?;
@@ -389,7 +389,7 @@ impl OpenAiProvider {
         let response = self
             .apply_auth_headers(client::post(format!("{base}/audio/speech")), api_key, &request.headers)
             .json(Value::Object(body))
-            .total_timeout(request.timeout)
+            .time_limit(request.timeout)
             .await?;
 
         if !response.successful() {
@@ -472,7 +472,7 @@ impl OpenAiProvider {
             )
             .attach("file", part)
             .form(&fields)
-            .total_timeout(request.timeout)
+            .time_limit(request.timeout)
             .await?;
 
         if !response.successful() {

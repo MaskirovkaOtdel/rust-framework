@@ -3,7 +3,7 @@
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
-use super::{OpenAiProvider, map_http_error, redact_api_key};
+use super::{OpenAiProvider, TimeLimit, map_http_error, redact_api_key};
 use crate::ai::config::{OpenAi, Xai};
 use crate::ai::error::ProviderError;
 use crate::ai::image::{GeneratedImage, ImageProviderResponse, ImageQuality, ImageRequest, ImageUsage};
@@ -105,7 +105,7 @@ impl XaiProvider {
         let mut req = client::post(self.images_endpoint(is_edit))
             .token(api_key)
             .json(Value::Object(body))
-            .total_timeout(request.timeout);
+            .time_limit(request.timeout);
         for (name, value) in &self.config.headers {
             req = req.header(name, value);
         }

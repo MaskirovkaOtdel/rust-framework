@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
-use super::map_http_error;
+use super::{TimeLimit, map_http_error};
 use crate::ai::classification::{
     BooleanAnswer, ChoiceAnswer, ClassificationAnswer, ClassificationAnswers, ClassificationProviderResponse,
     ClassificationRequest, Question, ScoreAnswer,
@@ -103,7 +103,7 @@ pub(crate) async fn send_classification_request(
         req = req.header(name, value);
     }
     if let Some(timeout) = request.timeout {
-        req = req.total_timeout(timeout);
+        req = req.time_limit(timeout);
     }
 
     let response = req.await?;

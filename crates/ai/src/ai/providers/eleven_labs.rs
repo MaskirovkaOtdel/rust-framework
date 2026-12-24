@@ -4,7 +4,7 @@
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
-use super::{map_http_error, push_form_value};
+use super::{TimeLimit, map_http_error, push_form_value};
 use crate::ai::audio::{AudioProviderResponse, AudioRequest, Voice};
 use crate::ai::config::ElevenLabs;
 use crate::ai::error::ProviderError;
@@ -64,7 +64,7 @@ impl ElevenLabsProvider {
         let mut req = client::post(endpoint)
             .header("xi-api-key", api_key)
             .json(Value::Object(body))
-            .total_timeout(request.timeout);
+            .time_limit(request.timeout);
         if !query.is_empty() {
             req = req.query(&query);
         }
@@ -114,7 +114,7 @@ impl ElevenLabsProvider {
         let endpoint = format!("{}/speech-to-text", self.base_url());
         let mut req = client::post(endpoint)
             .header("xi-api-key", api_key)
-            .total_timeout(request.timeout);
+            .time_limit(request.timeout);
         if !query.is_empty() {
             req = req.query(&query);
         }

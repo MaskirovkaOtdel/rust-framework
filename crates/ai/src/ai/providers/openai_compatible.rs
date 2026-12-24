@@ -8,7 +8,7 @@ use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
 use super::{
-    image_mime_for_format, map_http_error, parse_openai_audio_response, parse_openai_embeddings_response,
+    TimeLimit, image_mime_for_format, map_http_error, parse_openai_audio_response, parse_openai_embeddings_response,
     parse_openai_image_response, parse_openai_transcription_response, push_form_value, require_text_embedding_inputs,
 };
 use crate::ai::audio::{AudioProviderResponse, AudioRequest, Voice};
@@ -71,7 +71,7 @@ impl OpenAiCompatibleProvider {
             req = req.header(name, value);
         }
         if let Some(timeout) = request.timeout {
-            req = req.total_timeout(timeout);
+            req = req.time_limit(timeout);
         }
 
         let response = req.await?;
@@ -205,7 +205,7 @@ impl OpenAiCompatibleProvider {
             req = req.header(name, value);
         }
         if let Some(timeout) = request.timeout {
-            req = req.total_timeout(timeout);
+            req = req.time_limit(timeout);
         }
         req
     }
@@ -251,7 +251,7 @@ impl OpenAiCompatibleProvider {
         let response = self
             .apply_headers(client::post(format!("{base}/images/generations")), &request.headers)
             .json(Value::Object(body))
-            .total_timeout(request.timeout)
+            .time_limit(request.timeout)
             .await?;
 
         if !response.successful() {
@@ -295,7 +295,7 @@ impl OpenAiCompatibleProvider {
         let response = self
             .apply_headers(client::post(format!("{base}/audio/speech")), &request.headers)
             .json(Value::Object(body))
-            .total_timeout(request.timeout)
+            .time_limit(request.timeout)
             .await?;
 
         if !response.successful() {
@@ -330,7 +330,7 @@ impl OpenAiCompatibleProvider {
             .apply_headers(client::post(format!("{base}/audio/transcriptions")), &request.headers)
             .attach("file", part)
             .form(&fields)
-            .total_timeout(request.timeout)
+            .time_limit(request.timeout)
             .await?;
 
         if !response.successful() {

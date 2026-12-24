@@ -93,6 +93,8 @@ fn make_nullable(schema: Value) -> Value {
     serde_json::json!({ "anyOf": [schema, { "type": "null" }] })
 }
 
+use std::time::Duration;
+
 use base64::Engine as _;
 use serde_json::Value;
 
@@ -103,8 +105,19 @@ use super::image::{GeneratedImage, ImageProviderResponse, ImageUsage};
 use super::media::decode_base64;
 use super::message::Usage;
 use super::transcription::{TranscriptionProviderResponse, TranscriptionSegment, TranscriptionUsage};
-use crate::http::client::Response;
+use crate::http::client::{PendingRequest, Response};
 use crate::{Error, Result};
+
+pub(crate) trait TimeLimit {
+    /// Let the request take up to `limit`, even when that outlasts the HTTP client's own timeout.
+    fn time_limit(self, limit: Duration) -> Self;
+}
+
+impl TimeLimit for PendingRequest {
+    fn time_limit(self, limit: Duration) -> Self {
+        self.timeout(limit).total_timeout(limit)
+    }
+}
 
 /// Append a JSON value to a list of multipart/form fields. Arrays expand into repeated `key[]`
 /// entries; objects serialize as JSON strings.

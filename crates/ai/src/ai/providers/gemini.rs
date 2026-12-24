@@ -6,7 +6,7 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
-use super::{encode_questions, map_gemini_http_error, parse_classification_response, redact_api_key};
+use super::{TimeLimit, encode_questions, map_gemini_http_error, parse_classification_response, redact_api_key};
 use crate::ai::audio::{AudioProviderResponse, AudioRequest, Voice};
 use crate::ai::classification::{ClassificationInput, ClassificationProviderResponse, ClassificationRequest};
 use crate::ai::config::Gemini;
@@ -111,7 +111,7 @@ impl GeminiProvider {
             req = req.header(name, value);
         }
         if let Some(timeout) = request.timeout {
-            req = req.total_timeout(timeout);
+            req = req.time_limit(timeout);
         }
 
         let response = req.await?;
@@ -168,7 +168,7 @@ impl GeminiProvider {
             req = req.header(name, value);
         }
         if let Some(timeout) = request.timeout {
-            req = req.total_timeout(timeout);
+            req = req.time_limit(timeout);
         }
 
         let response = req.await?;
@@ -373,7 +373,7 @@ impl GeminiProvider {
         }
         req = req.json(body);
         if let Some(timeout) = request.timeout {
-            req = req.total_timeout(timeout);
+            req = req.time_limit(timeout);
         }
         Ok(req)
     }
@@ -388,7 +388,7 @@ impl GeminiProvider {
         let mut req = client::post(self.endpoint(false))
             .header("x-goog-api-key", key)
             .json(body)
-            .total_timeout(timeout);
+            .time_limit(timeout);
         for (name, value) in &self.config.headers {
             req = req.header(name, value);
         }

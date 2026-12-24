@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 
-use super::{map_http_error, map_laravel_cloud_http_error, redact_api_key};
+use super::{TimeLimit, map_http_error, map_laravel_cloud_http_error, redact_api_key};
 use crate::ai::config::Anthropic;
 use crate::ai::error::{InsufficientCredits, Overloaded, ProviderError, RateLimited};
 use crate::ai::message::{
@@ -202,7 +202,7 @@ impl AnthropicProvider {
         }
         req = req.json(body);
         if let Some(timeout) = request.timeout {
-            req = req.total_timeout(timeout);
+            req = req.time_limit(timeout);
         }
         Ok(req)
     }

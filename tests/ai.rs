@@ -2525,6 +2525,66 @@ async fn streams_cut_off_before_the_provider_finishes_fail_the_step() {
 }
 
 #[tokio::test]
+async fn ai_requests_may_outlast_the_http_clients_timeout() {
+    use std::time::Duration;
+
+    use laravel::time::ToSpan;
+
+    let slow = Duration::from_millis(400);
+    let router = axum::Router::new()
+        .route(
+            "/responses",
+            axum::routing::post(async move |body: String| {
+                if body.contains("\"stream\":true") {
+                    let event = json!({
+                        "type": "response.completed",
+                        "response": { "id": "resp_1", "status": "completed", "output": [] }
+                    });
+                    let events = futures_util::stream::once(async move {
+                        tokio::time::sleep(slow).await;
+                        Ok::<_, std::convert::Infallible>(format!("data: {event}\n\n"))
+                    });
+                    return axum::body::Body::from_stream(events);
+                }
+                tokio::time::sleep(slow).await;
+                let output = json!([{ "type": "message", "content": [{ "type": "output_text", "text": "Done." }] }]);
+                json!({ "id": "resp_1", "status": "completed", "output": output })
+                    .to_string()
+                    .into()
+            }),
+        )
+        .route(
+            "/images/generations",
+            axum::routing::post(async move || {
+                tokio::time::sleep(slow).await;
+                json!({ "data": [{ "b64_json": "aW1hZ2U=" }] }).to_string()
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            config.set(Ai::default());
+        })
+        .with_services(|app| {
+            app.instance(client::Client::new().timeout(100.milliseconds()));
+        })
+        .create()
+        .scope(async || {
+            let openai = || OpenAi::with_api_key("key").base_url(&url);
+            let prompt = || ai::prompt("Hi").provider(openai()).timeout(2.minutes());
+
+            assert_eq!(prompt().await.unwrap().output, "Done.");
+            prompt().stream().finish().await.unwrap();
+            ai::image("A donut").provider(openai()).await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn gemini_tool_calls_with_unparsable_arguments_do_not_run() {
     let call = concat!(
         "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"name\":\"refund_order\",\"arguments\":{}}}\n\n",
