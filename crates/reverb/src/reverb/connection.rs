@@ -425,18 +425,35 @@ fn allows(allowed: &[String], origin: Option<&str>) -> bool {
 }
 
 fn matches_pattern(pattern: &str, value: &str) -> bool {
-    match pattern.split_once('*') {
-        None => pattern == value,
-        Some((prefix, rest)) => {
-            let Some(remaining) = value.strip_prefix(prefix) else {
-                return false;
-            };
-
-            (0..=remaining.len())
-                .filter(|start| remaining.is_char_boundary(*start))
-                .any(|start| matches_pattern(rest, &remaining[start..]))
+    // Iterative two-pointer glob match with single-star backtracking. The recursive
+    // version retried every split point for every `*`, so a multi-wildcard pattern
+    // against a long host that matches prefixes but fails late cost exponential time -
+    // and the host comes from the attacker-controlled `Origin` header, pre-auth.
+    let pattern: Vec<char> = pattern.chars().collect();
+    let value: Vec<char> = value.chars().collect();
+    let (mut p, mut v) = (0, 0);
+    let (mut star, mut retry) = (None, 0);
+    while v < value.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            retry = v;
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == value[v] {
+            p += 1;
+            v += 1;
+        } else if let Some(star_at) = star {
+            p = star_at + 1;
+            retry += 1;
+            v = retry;
+        } else {
+            return false;
         }
     }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+
+    p == pattern.len()
 }
 
 #[cfg(test)]
@@ -453,6 +470,21 @@ mod tests {
         assert!(!allows(&allowed, Some("https://evil.test")));
         assert!(!allows(&allowed, None));
         assert!(allows(&["*".to_owned()], None));
+    }
+
+    #[test]
+    fn multi_wildcard_origins_match_without_backtracking_blowup() {
+        let allowed = ["*.*.*.*.example.com".to_owned()];
+        assert!(allows(&allowed, Some("https://a.b.c.d.example.com")));
+        assert!(!allows(&allowed, Some("https://a.b.c.d.example.org")));
+        assert!(!allows(&allowed, Some("https://example.com")));
+
+        // A long host that matches every wildcard prefix but fails at the suffix used to
+        // cost exponential time in the recursive matcher; this must simply return false.
+        let crafted = format!("https://{}.example.org", "a.".repeat(200));
+        assert!(!allows(&allowed, Some(&crafted)));
+        let crafted = format!("https://{}", "a".repeat(500));
+        assert!(!allows(&allowed, Some(&crafted)));
     }
 
     #[test]
