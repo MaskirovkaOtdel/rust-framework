@@ -167,7 +167,9 @@ impl Channel {
                 }
                 None => {
                     self.anonymous += 1;
-                    true
+                    // An anonymous subscriber has no member identity to announce: returning
+                    // `true` here would broadcast a `member_added` with an empty payload.
+                    false
                 }
             };
         self.subscribers.insert(socket, subscriber);

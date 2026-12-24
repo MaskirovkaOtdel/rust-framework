@@ -688,3 +688,17 @@ async fn middleware_reads_the_clients_address() {
         "{established}"
     );
 }
+
+#[tokio::test]
+async fn presence_subscription_without_a_user_id_broadcasts_no_member_added() {
+    let server = Server::start(|_| {}).await;
+    let mut member = server.browser().await;
+    let mut anonymous = server.browser().await;
+
+    member.subscribe("presence-lobby", Some(json!({ "user_id": 1 }))).await;
+    // Signed without `channel_data`, so the subscription carries no `user_id`...
+    let joined = anonymous.subscribe("presence-lobby", None).await;
+    assert_eq!(joined["event"], "pusher_internal:subscription_succeeded");
+    // ...and the existing member must not be told an empty member joined.
+    member.receives_nothing().await;
+}
