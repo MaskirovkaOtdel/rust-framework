@@ -475,7 +475,7 @@ struct ChatStreamState {
     response_id: Option<String>,
     text: String,
     reasoning: String,
-    usage: Usage,
+    raw_usage: Value,
     finish_reason: FinishReason,
     raw_finish_reason: Option<String>,
     text_started: bool,
@@ -492,7 +492,7 @@ impl ChatStreamState {
             response_id: None,
             text: String::new(),
             reasoning: String::new(),
-            usage: Usage::default(),
+            raw_usage: Value::Null,
             finish_reason: FinishReason::Stop,
             raw_finish_reason: None,
             text_started: false,
@@ -512,8 +512,8 @@ impl ChatStreamState {
         if let Some(usage) = payload.get("usage")
             && usage.is_object()
         {
-            self.usage = parse_chat_usage(usage);
-            out.push(Ok(StepEvent::Usage(self.usage.clone())));
+            self.raw_usage = usage.clone();
+            out.push(Ok(StepEvent::Usage(parse_chat_usage(usage))));
         }
 
         let Some(choice) = payload.pointer("/choices/0") else {
@@ -674,7 +674,8 @@ impl ChatStreamState {
             tool_calls,
             finish_reason: self.finish_reason,
             raw_finish_reason: self.raw_finish_reason.take(),
-            usage: self.usage.clone(),
+            usage: parse_chat_usage(&self.raw_usage),
+            raw_usage: self.raw_usage.take(),
             provider: self.provider.clone(),
             model: self.model.clone(),
             response_id: self.response_id.take(),
@@ -736,7 +737,8 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
         tool_calls,
         finish_reason,
         raw_finish_reason,
-        usage: payload.get("usage").map(parse_chat_usage).unwrap_or_default(),
+        usage: parse_chat_usage(&payload["usage"]),
+        raw_usage: payload["usage"].clone(),
         provider: provider.to_owned(),
         model: payload
             .get("model")

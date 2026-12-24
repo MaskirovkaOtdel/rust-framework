@@ -1026,6 +1026,7 @@ async fn run_steps<A: Agent>(
                 finish_reason: step_response.finish_reason,
                 raw_finish_reason: step_response.raw_finish_reason.clone(),
                 usage: step_response.usage.clone(),
+                raw_usage: step_response.raw_usage.clone(),
                 citations: step_response.citations.clone(),
                 replay_blocks: step_response.replay_blocks.clone(),
             };

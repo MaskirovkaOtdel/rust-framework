@@ -750,6 +750,19 @@ let cached = response.usage.cache_read_input_tokens.unwrap_or(0);
 let uncached = response.usage.uncached_input_tokens();
 ```
 
+Some providers also report details that affect what a request costs but aren't token counts, such as Anthropic's `speed` and web search count. Each step's `raw_usage` holds the provider's own `usage` object as a `serde_json::Value`, so you can read any field the provider sends:
+
+```rust
+for step in &response.steps {
+    let speed = step.raw_usage["speed"].as_str();
+    let searches = step.raw_usage["server_tool_use"]["web_search_requests"].as_u64();
+
+    tracing::info!(step = step.number, speed, searches, "Step finished");
+}
+```
+
+The keys inside `raw_usage` differ between providers. A key the provider didn't send reads as `null`, so `as_str` and `as_u64` return `None` for it.
+
 `response.steps` records every completed model turn in order, while `response.stopped_by` tells you why the loop ended (for example, `StoppedBy::Model`, `StoppedBy::MaxSteps`, or `StoppedBy::Approval`).
 
 #### Returning responses from handlers

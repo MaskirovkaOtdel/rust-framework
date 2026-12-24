@@ -138,6 +138,10 @@ pub struct StepResponse {
     pub raw_finish_reason: Option<String>,
     /// Token usage for this step.
     pub usage: Usage,
+    /// The provider's own `usage` object, including details [`Usage`] has no field for, or `null` if
+    /// it reported none.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub raw_usage: Value,
     /// Provider name that answered.
     pub provider: String,
     /// Model ID that answered.
@@ -167,6 +171,7 @@ impl StepResponse {
             finish_reason: FinishReason::Stop,
             raw_finish_reason: None,
             usage: Usage::default(),
+            raw_usage: Value::Null,
             provider: provider.into(),
             model: model.into(),
             response_id: None,
@@ -191,6 +196,10 @@ impl StepResponse {
 
 /// A single streamed chunk emitted by a [`TextProvider`](super::TextProvider) during a step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a step finishes once, and boxing its response would complicate every custom provider"
+)]
 pub enum StepEvent {
     /// A text block started.
     TextStart {
@@ -295,6 +304,10 @@ pub struct Step {
     pub raw_finish_reason: Option<String>,
     /// Token usage for this step.
     pub usage: Usage,
+    /// The provider's own `usage` object, including details [`Usage`] has no field for, or `null` if
+    /// it reported none.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub raw_usage: Value,
     /// Citations reported in this step.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub citations: Vec<Citation>,

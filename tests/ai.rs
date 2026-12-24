@@ -1956,6 +1956,54 @@ async fn failover_after_a_tool_step_continues_the_run_on_the_next_provider() {
 }
 
 #[tokio::test]
+async fn steps_keep_the_usage_object_their_provider_reported() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            config.set(Ai::default());
+        })
+        .create();
+
+    app.scope(async || {
+        let usage = json!({
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "speed": "fast",
+            "server_tool_use": { "web_search_requests": 3 }
+        });
+        let message = json!({
+            "id": "msg_1",
+            "model": "claude-opus-5-5",
+            "content": [{ "type": "text", "text": "Hello" }],
+            "stop_reason": "end_turn",
+            "usage": usage
+        });
+        // The stream reports the speed when the message starts and counts the searches when it ends...
+        let stream = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1,\"speed\":\"fast\",\"server_tool_use\":{\"web_search_requests\":0}}}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5,\"server_tool_use\":{\"web_search_requests\":3}}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let _http = client::fake()
+            .with(
+                "https://api.anthropic.com/v1/messages",
+                client::sequence()
+                    .push(client::response().json(&message))
+                    .push(client::response().body(stream)),
+            )
+            .prevent_stray_requests();
+
+        let anthropic = || Anthropic::with_api_key("sk-ant-test");
+        let prompted = ai::prompt("Hi").provider(anthropic()).await.unwrap();
+        let streamed = ai::prompt("Hi").provider(anthropic()).stream().finish().await.unwrap();
+
+        assert_eq!(prompted.steps[0].raw_usage, usage);
+        assert_eq!(streamed.steps[0].raw_usage, usage);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn laravel_cloud_gateway_routes_anthropic_and_open_responses_and_enforces_rules() {
     use laravel::ai::{Attachment, ProviderOptions};
 

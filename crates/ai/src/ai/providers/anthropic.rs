@@ -307,7 +307,7 @@ struct AnthropicStreamState {
     citations: Vec<Citation>,
     seen_citation_urls: HashSet<String>,
     replay_blocks: Vec<ReplayBlock>,
-    raw_usage: Map<String, Value>,
+    raw_usage: Value,
     finish_reason: FinishReason,
     raw_finish_reason: Option<String>,
     blocks: BTreeMap<usize, StreamedBlock>,
@@ -367,7 +367,7 @@ impl AnthropicStreamState {
             citations: Vec::new(),
             seen_citation_urls: HashSet::new(),
             replay_blocks: Vec::new(),
-            raw_usage: Map::new(),
+            raw_usage: Value::Null,
             finish_reason: FinishReason::Stop,
             raw_finish_reason: None,
             blocks: BTreeMap::new(),
@@ -388,7 +388,7 @@ impl AnthropicStreamState {
                     }
                     if let Some(usage) = message.get("usage") {
                         merge_anthropic_usage(&mut self.raw_usage, usage);
-                        if !self.raw_usage.is_empty() {
+                        if !self.raw_usage.is_null() {
                             out.push(Ok(StepEvent::Usage(parse_anthropic_usage(&self.raw_usage))));
                         }
                     }
@@ -496,7 +496,7 @@ impl AnthropicStreamState {
                 }
                 if let Some(usage) = payload.get("usage") {
                     merge_anthropic_usage(&mut self.raw_usage, usage);
-                    if !self.raw_usage.is_empty() {
+                    if !self.raw_usage.is_null() {
                         out.push(Ok(StepEvent::Usage(parse_anthropic_usage(&self.raw_usage))));
                     }
                 }
@@ -533,6 +533,7 @@ impl AnthropicStreamState {
             finish_reason: self.finish_reason,
             raw_finish_reason: self.raw_finish_reason.take(),
             usage: parse_anthropic_usage(&self.raw_usage),
+            raw_usage: self.raw_usage.take(),
             provider: self.provider.clone(),
             model: self.model.clone(),
             response_id: self.response_id.take(),
@@ -583,12 +584,6 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
         }
     }
 
-    let usage = payload
-        .get("usage")
-        .and_then(Value::as_object)
-        .map(parse_anthropic_usage)
-        .unwrap_or_default();
-
     let raw_finish_reason = payload.get("stop_reason").and_then(Value::as_str).map(str::to_owned);
     let finish_reason = raw_finish_reason
         .as_deref()
@@ -601,7 +596,8 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
         tool_calls,
         finish_reason,
         raw_finish_reason,
-        usage,
+        usage: parse_anthropic_usage(&payload["usage"]),
+        raw_usage: payload["usage"].clone(),
         provider: provider.to_owned(),
         model: payload
             .get("model")
@@ -1006,7 +1002,7 @@ fn encode_reasoning(model: &str, effort: ReasoningEffort) -> Option<(Value, Opti
     Some((json!({ "type": "enabled", "budget_tokens": budget }), None))
 }
 
-fn merge_anthropic_usage(acc: &mut Map<String, Value>, raw: &Value) {
+fn merge_anthropic_usage(acc: &mut Value, raw: &Value) {
     let Some(obj) = raw.as_object() else {
         return;
     };
@@ -1024,11 +1020,11 @@ fn merge_anthropic_usage(acc: &mut Map<String, Value>, raw: &Value) {
             }
             continue;
         }
-        acc.insert(key.clone(), value.clone());
+        acc[key] = value.clone();
     }
 }
 
-fn parse_anthropic_usage(raw: &Map<String, Value>) -> Usage {
+fn parse_anthropic_usage(raw: &Value) -> Usage {
     let input = raw.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
     let cache_read = raw.get("cache_read_input_tokens").and_then(Value::as_u64);
     let cache_write = raw.get("cache_creation_input_tokens").and_then(Value::as_u64);

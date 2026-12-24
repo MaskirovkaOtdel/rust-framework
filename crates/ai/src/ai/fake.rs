@@ -130,6 +130,7 @@ impl Reply {
             finish_reason,
             raw_finish_reason: None,
             usage: self.usage,
+            raw_usage: Value::Null,
             provider: provider.to_owned(),
             model: model.to_owned(),
             response_id: Some(format!(

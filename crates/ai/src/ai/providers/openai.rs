@@ -616,7 +616,7 @@ struct OpenAiStreamState {
     tool_calls: Vec<ToolCall>,
     citations: Vec<Citation>,
     replay_blocks: Vec<ReplayBlock>,
-    usage: Usage,
+    raw_usage: Value,
     finish_reason: FinishReason,
     raw_finish_reason: Option<String>,
     text_started: bool,
@@ -636,7 +636,7 @@ impl OpenAiStreamState {
             tool_calls: Vec::new(),
             citations: Vec::new(),
             replay_blocks: Vec::new(),
-            usage: Usage::default(),
+            raw_usage: Value::Null,
             finish_reason: FinishReason::Stop,
             raw_finish_reason: None,
             text_started: false,
@@ -798,7 +798,7 @@ impl OpenAiStreamState {
                         self.response_id = Some(id.to_owned());
                     }
                     if let Some(usage) = resp.get("usage") {
-                        self.usage = parse_openai_usage(usage);
+                        self.raw_usage = usage.clone();
                     }
                     let status = resp.get("status").and_then(Value::as_str).unwrap_or("completed");
                     let incomplete_reason = resp.pointer("/incomplete_details/reason").and_then(Value::as_str);
@@ -837,7 +837,8 @@ impl OpenAiStreamState {
             tool_calls: std::mem::take(&mut self.tool_calls),
             finish_reason: self.finish_reason,
             raw_finish_reason: self.raw_finish_reason.take(),
-            usage: self.usage.clone(),
+            usage: parse_openai_usage(&self.raw_usage),
+            raw_usage: self.raw_usage.take(),
             provider: self.provider.clone(),
             model: self.model.clone(),
             response_id: self.response_id.take(),
@@ -910,7 +911,6 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
     }
 
     let response_id = payload.get("id").and_then(Value::as_str).map(str::to_owned);
-    let usage = payload.get("usage").map(parse_openai_usage).unwrap_or_default();
     let status = payload.get("status").and_then(Value::as_str).unwrap_or("completed");
     let incomplete_reason = payload.pointer("/incomplete_details/reason").and_then(Value::as_str);
     let finish_reason = map_openai_finish(status, incomplete_reason, !tool_calls.is_empty());
@@ -921,7 +921,8 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
         tool_calls,
         finish_reason,
         raw_finish_reason: incomplete_reason.or(Some(status)).map(str::to_owned),
-        usage,
+        usage: parse_openai_usage(&payload["usage"]),
+        raw_usage: payload["usage"].clone(),
         provider: provider.to_owned(),
         model: payload
             .get("model")
