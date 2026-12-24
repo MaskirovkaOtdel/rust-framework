@@ -956,6 +956,64 @@ async fn unparsed_arguments_are_repaired_before_approval_when_no_parameter_is_re
     .await;
 }
 
+#[derive(Default)]
+struct StructuredRefundAgent {
+    refunded: Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
+/// Issue a structured-output refund (requires approval).
+#[ai::tool(approve = needs_structured_refund_approval)]
+async fn structured_refund(agent: &StructuredRefundAgent, amount_cents: u64) -> Result<String> {
+    agent.refunded.lock().unwrap().push(amount_cents);
+    Ok(format!("Refunded {amount_cents} cents."))
+}
+
+fn needs_structured_refund_approval(_agent: &StructuredRefundAgent, amount_cents: &u64) -> Option<Approval> {
+    (*amount_cents > 0).then(|| Approval::required("Refund requires approval"))
+}
+
+#[ai::agent]
+impl Agent for StructuredRefundAgent {
+    type Output = TicketTriage;
+
+    fn instructions(&self) -> String {
+        "Handle refunds and triage the ticket.".into()
+    }
+
+    fn tools(&self) -> Tools<Self> {
+        ai::tools![structured_refund]
+    }
+}
+
+#[tokio::test]
+async fn bare_rejecting_a_structured_agents_approvals_returns_the_placeholder_output() {
+    let app = test_app();
+    app.scope(async || {
+        let refunded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let make_agent = || StructuredRefundAgent {
+            refunded: Arc::clone(&refunded),
+        };
+
+        let _fake = ai::fake()
+            .script::<StructuredRefundAgent>([Reply::call("structured_refund", json!({ "amount_cents": 12_000 }))]);
+        let paused = make_agent().prompt("Refund $120").await.unwrap();
+        assert_eq!(paused.stopped_by, StoppedBy::Approval);
+        assert!(paused.is_awaiting_approval());
+
+        // Bare-rejecting every call used to fail with `InvalidOutput`, because the
+        // resume early return parsed the empty final text instead of using the
+        // structured-output placeholder the pause path builds for the same stop.
+        let _fake = ai::fake().prevent_stray_prompts();
+        let rejected = make_agent()
+            .resume_approvals(paused.messages, Decisions::reject_all(""))
+            .await
+            .unwrap();
+        assert_eq!(rejected.output.summary, "example");
+        assert!(refunded.lock().unwrap().is_empty());
+    })
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // 5. Steering
 // ---------------------------------------------------------------------------

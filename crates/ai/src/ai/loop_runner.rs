@@ -454,7 +454,11 @@ async fn run_steps<A: Agent>(
 
         if !should_continue {
             let final_text = String::new();
-            let output = parse_output::<A::Output>(&final_text)?;
+            // Every call was bare-rejected, so the loop stops here without asking the
+            // model again - the same stop the pause path produces. Share its output
+            // handling: a structured agent gets the schema-example placeholder instead
+            // of an `InvalidOutput` failure for the empty final text.
+            let output = stopped_output::<A::Output>(&final_text)?;
             return Ok(Response {
                 output,
                 text: final_text,
@@ -1175,13 +1179,7 @@ async fn run_steps<A: Agent>(
         && final_text.trim().is_empty()
     {
         // When a structured agent pauses mid-loop for approval or middleware stop, fall back to a placeholder if possible...
-        let placeholder = super::schema::example_from_schema(&A::Output::schema());
-        serde_json::from_value::<A::Output>(placeholder).map_err(|error| {
-            Error::from(InvalidOutput {
-                reason: error.to_string(),
-                raw_text: final_text.clone(),
-            })
-        })?
+        stopped_output::<A::Output>(&final_text)?
     } else {
         parse_output::<A::Output>(&final_text)?
     };
@@ -1833,6 +1831,24 @@ fn build_response_format<O: Schema + 'static>() -> ResponseFormat {
             strict: true,
         }
     }
+}
+
+/// The output of a loop that stopped (approval pause, or an approval resume where every
+/// call was bare-rejected) before the model produced final text: for a structured output
+/// with empty text, build the schema-example placeholder the pause path uses, instead of
+/// failing with `InvalidOutput`; anything else parses as usual.
+fn stopped_output<O: Schema + DeserializeOwned + 'static>(raw_text: &str) -> Result<O> {
+    if !is_plain_text::<O>() && raw_text.trim().is_empty() {
+        let placeholder = super::schema::example_from_schema(&O::schema());
+        return serde_json::from_value::<O>(placeholder).map_err(|error| {
+            Error::from(InvalidOutput {
+                reason: error.to_string(),
+                raw_text: raw_text.to_owned(),
+            })
+        });
+    }
+
+    parse_output::<O>(raw_text)
 }
 
 fn parse_output<O: Schema + DeserializeOwned + 'static>(raw_text: &str) -> Result<O> {
