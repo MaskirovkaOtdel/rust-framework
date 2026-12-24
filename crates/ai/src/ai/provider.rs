@@ -111,6 +111,7 @@ pub(crate) async fn collect_step_stream_with_usage(
         if response.model.is_empty() {
             response.model = model.to_owned();
         }
+        response.drop_cut_off_tool_calls();
         return Ok(response);
     }
 

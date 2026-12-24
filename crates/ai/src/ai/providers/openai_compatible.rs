@@ -820,6 +820,9 @@ fn encode_messages(messages: &[Message]) -> Vec<Value> {
                         })
                     })
                     .collect();
+                if text.is_empty() && calls.is_empty() {
+                    continue;
+                }
                 if !calls.is_empty() {
                     msg.insert("tool_calls".into(), Value::Array(calls));
                 }

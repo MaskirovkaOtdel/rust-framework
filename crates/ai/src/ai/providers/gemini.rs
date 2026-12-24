@@ -1381,8 +1381,6 @@ impl GeminiStreamState {
             }));
         }
 
-        let (pre_finish_reason, _) = extract_finish_reason(interaction, false);
-
         let steps: Vec<Value> = if self.steps.is_empty() {
             interaction
                 .get("steps")
@@ -1390,21 +1388,7 @@ impl GeminiStreamState {
                 .cloned()
                 .unwrap_or_default()
         } else {
-            self.steps
-                .iter()
-                .filter(|(idx, step)| {
-                    if pre_finish_reason == FinishReason::Length
-                        && step.get("type").and_then(Value::as_str) == Some("function_call")
-                        && let Some(raw) = self.partial_args.get(idx)
-                        && !raw.trim().is_empty()
-                        && serde_json::from_str::<Value>(raw).is_err()
-                    {
-                        return false;
-                    }
-                    true
-                })
-                .map(|(_, step)| Value::Object(step.clone()))
-                .collect()
+            self.steps.values().cloned().map(Value::Object).collect()
         };
 
         let tool_calls = extract_tool_calls(&steps);
@@ -1681,15 +1665,13 @@ fn extract_usage(payload: &Value) -> Usage {
 
 fn extract_finish_reason(payload: &Value, has_tool_calls: bool) -> (FinishReason, Option<String>) {
     let status = payload.get("status").and_then(Value::as_str).map(str::to_owned);
-    if has_tool_calls {
-        return (FinishReason::ToolCalls, status);
-    }
-    if was_blocked(payload.get("errors").and_then(Value::as_array)) {
+    if !has_tool_calls && was_blocked(payload.get("errors").and_then(Value::as_array)) {
         return (FinishReason::ContentFilter, status);
     }
     let reason = match status.as_deref() {
-        Some("completed") => FinishReason::Stop,
         Some("incomplete") => FinishReason::Length,
+        _ if has_tool_calls => FinishReason::ToolCalls,
+        Some("completed") => FinishReason::Stop,
         Some("requires_action") => FinishReason::ToolCalls,
         _ => FinishReason::Unknown,
     };

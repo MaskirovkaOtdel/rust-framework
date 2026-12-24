@@ -175,6 +175,18 @@ impl StepResponse {
             replay_blocks: Vec::new(),
         }
     }
+
+    /// Drop the tool calls of a reply that hit the output token limit, since their arguments may be incomplete.
+    pub(crate) fn drop_cut_off_tool_calls(&mut self) {
+        if self.finish_reason != FinishReason::Length || self.tool_calls.is_empty() {
+            return;
+        }
+        self.tool_calls.clear();
+
+        // Both can carry the dropped calls into the next request, where providers reject calls without results...
+        self.replay_blocks.clear();
+        self.continuation_token = None;
+    }
 }
 
 /// A single streamed chunk emitted by a [`TextProvider`](super::TextProvider) during a step.

@@ -2568,6 +2568,137 @@ async fn gemini_tool_calls_with_unparsable_arguments_do_not_run() {
 }
 
 #[tokio::test]
+async fn tool_calls_cut_off_by_the_token_limit_do_not_run() {
+    #[derive(Debug, Serialize, Deserialize, Schema)]
+    struct Refund {
+        summary: String,
+    }
+
+    // Each reply reaches the token limit before the call's arguments are written...
+    let anthropic_call = json!({ "type": "tool_use", "id": "call_1", "name": "refund_order", "input": {} });
+    let anthropic = |stop_reason: &str| {
+        (
+            json!({ "id": "msg_1", "stop_reason": stop_reason, "content": [anthropic_call] }),
+            vec![
+                json!({ "type": "content_block_start", "index": 0, "content_block": anthropic_call }),
+                json!({ "type": "content_block_stop", "index": 0 }),
+                json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason } }),
+                json!({ "type": "message_stop" }),
+            ],
+        )
+    };
+    let openai_call =
+        json!({ "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "refund_order", "arguments": "" });
+    let openai_reply = json!({
+        "id": "resp_1", "status": "incomplete", "incomplete_details": { "reason": "max_output_tokens" },
+        "output": [openai_call],
+    });
+    let openai_events = vec![
+        json!({ "type": "response.output_item.added", "item": openai_call }),
+        json!({ "type": "response.output_item.done", "item": openai_call }),
+        json!({ "type": "response.incomplete", "response": openai_reply }),
+    ];
+    let chat_calls = json!([{ "index": 0, "id": "call_1", "function": { "name": "refund_order", "arguments": "" } }]);
+    let chat =
+        |message: &str| json!({ "choices": [{ message: { "tool_calls": chat_calls }, "finish_reason": "length" }] });
+    let gemini_call = json!({ "type": "function_call", "id": "call_1", "name": "refund_order", "arguments": {} });
+    let gemini_events = vec![
+        json!({ "event_type": "step.start", "index": 0, "step": gemini_call }),
+        json!({ "event_type": "interaction.completed", "interaction": { "id": "int_1", "status": "incomplete" } }),
+    ];
+
+    let url = "https://cut-off.test/v1";
+    let anthropic_provider = || ProviderTarget::from(Anthropic::with_api_key("key").base_url(url));
+    let cases = [
+        ("anthropic", anthropic_provider(), anthropic("max_tokens")),
+        (
+            "anthropic context window",
+            anthropic_provider(),
+            anthropic("model_context_window_exceeded"),
+        ),
+        (
+            "openai",
+            OpenAi::with_api_key("key").base_url(url).into(),
+            (openai_reply, openai_events),
+        ),
+        (
+            "openai compatible",
+            OpenAiCompatible::new(url).default_model("llama-3.3").into(),
+            (chat("message"), vec![chat("delta")]),
+        ),
+        (
+            "gemini",
+            Gemini::with_api_key("key").base_url(url).into(),
+            (
+                json!({ "id": "int_1", "status": "incomplete", "steps": [gemini_call] }),
+                gemini_events,
+            ),
+        ),
+    ];
+
+    test_app()
+        .scope(async || {
+            for (case, provider, (reply, events)) in cases {
+                let sse: Vec<String> = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+                let http = client::fake()
+                    .with(
+                        "https://cut-off.test/*",
+                        client::sequence()
+                            .push(client::response().json(&reply))
+                            .push(client::response().status(500))
+                            .push(client::response().body(sse.concat()))
+                            .push(client::response().status(500)),
+                    )
+                    .prevent_stray_requests();
+                let steps = Arc::new(Mutex::new(Vec::new()));
+                let prompt = || {
+                    let steps = Arc::clone(&steps);
+                    ai::prompt("Refund order 4")
+                        .output::<Refund>()
+                        .tool(refund_order::tool())
+                        .provider(provider.clone())
+                        .on_step_finish(move |step| {
+                            steps.lock().unwrap().push(step.clone());
+                            std::future::ready(())
+                        })
+                };
+
+                // The empty reply isn't a `Refund`, so the agent asks again, which fails here...
+                assert!(prompt().await.is_err(), "{case}");
+                let mut stream = prompt().stream();
+                let mut errors = Vec::new();
+                while let Some(event) = stream.next().await {
+                    match event {
+                        Ok(Event::ToolCall(call)) => panic!("{case}: the cut-off call was requested: {call:?}"),
+                        Ok(Event::ToolInputError { id, .. }) => errors.push(id),
+                        _ => {}
+                    }
+                }
+                assert_eq!(errors, ["call_1"], "{case}");
+
+                let steps = steps.lock().unwrap();
+                assert_eq!(steps.len(), 2, "{case}");
+                for step in steps.iter() {
+                    assert_eq!(step.finish_reason, ai::FinishReason::Length, "{case}");
+                    assert!(
+                        step.tool_calls.is_empty() && step.tool_results.is_empty(),
+                        "{case}: {step:?}"
+                    );
+                }
+
+                for (request, _) in [&http.recorded()[1], &http.recorded()[3]] {
+                    let body: Value = serde_json::from_slice(request.body()).unwrap();
+                    assert!(body.get("previous_response_id").is_none(), "{case}: {body}");
+                    let history = body.get("input").or_else(|| body.get("messages")).unwrap();
+                    assert_eq!(history.as_array().unwrap().len(), 2, "{case}: {history}");
+                    assert!(!history.to_string().contains("call_1"), "{case}: {history}");
+                }
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn openai_compatible_streams_keep_parallel_tool_calls_apart() {
     let paris = r#"{"city":"Paris"}"#;
     let rome = r#"{"city":"Rome"}"#;

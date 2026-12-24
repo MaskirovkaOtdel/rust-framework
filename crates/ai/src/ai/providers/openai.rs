@@ -1125,11 +1125,9 @@ fn parse_openai_usage(raw: &Value) -> Usage {
 }
 
 fn map_openai_finish(status: &str, incomplete_reason: Option<&str>, has_tool_calls: bool) -> FinishReason {
-    if has_tool_calls {
-        return FinishReason::ToolCalls;
-    }
     match (status, incomplete_reason) {
         (_, Some("max_output_tokens")) => FinishReason::Length,
+        _ if has_tool_calls => FinishReason::ToolCalls,
         (_, Some("content_filter")) => FinishReason::ContentFilter,
         ("completed", _) => FinishReason::Stop,
         ("cancelled", _) => FinishReason::Cancelled,

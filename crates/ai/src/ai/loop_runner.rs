@@ -673,7 +673,8 @@ async fn run_steps<A: Agent>(
                     return Ok(ControlFlow::Break(()));
                 }
                 StepResultKind::Response(resp) => {
-                    let resp = *resp;
+                    let mut resp = *resp;
+                    resp.drop_cut_off_tool_calls();
                     if let Some(tx) = stream_tx {
                         if !stream_started {
                             stream_started = true;
@@ -786,11 +787,7 @@ async fn run_steps<A: Agent>(
                                         }
                                         let _ = tx.send(Ok(Event::ToolInputDelta { id, delta })).await;
                                     }
-                                    StepEvent::ToolCall(call) => {
-                                        unfinished_inputs.remove(&call.id);
-                                        tool_calls.push(call.clone());
-                                        let _ = tx.send(Ok(Event::ToolCall(call))).await;
-                                    }
+                                    StepEvent::ToolCall(call) => tool_calls.push(call),
                                     StepEvent::Citation(citation) => {
                                         citations.push(citation.clone());
                                         let _ = tx.send(Ok(Event::Citation(citation))).await;
@@ -826,6 +823,12 @@ async fn run_steps<A: Agent>(
                                         if resp.citations.is_empty() && !citations.is_empty() {
                                             resp.citations = std::mem::take(&mut citations);
                                         }
+                                        // Clients may run a call as soon as they receive it, so wait for the finish reason...
+                                        resp.drop_cut_off_tool_calls();
+                                        for call in &resp.tool_calls {
+                                            unfinished_inputs.remove(&call.id);
+                                            let _ = tx.send(Ok(Event::ToolCall(call.clone()))).await;
+                                        }
                                         finish = Some(resp);
                                     }
                                 },
@@ -845,15 +848,14 @@ async fn run_steps<A: Agent>(
                             }
                         }
 
-                        // Report any tool calls whose JSON input started streaming but never completed...
+                        // Report any tool calls that started streaming but won't run...
                         for (id, (tool_name, input)) in unfinished_inputs {
                             let _ = tx
                                 .send(Ok(Event::ToolInputError {
                                     id,
                                     tool_name,
                                     input,
-                                    error: "This tool call was not executed because its input did not complete."
-                                        .to_owned(),
+                                    error: "This tool call was not executed because the reply was cut off.".to_owned(),
                                 }))
                                 .await;
                         }
