@@ -787,10 +787,12 @@ impl Group {
         let mut last_error = DatabaseError::PoolClosed;
         let mut last_pool: Option<&Arc<Pool>> = None;
 
+        // One deadline for the whole group: the caller's acquire timeout is the total
+        // wait across every pool, not a fresh timeout per pool.
+        let deadline = tokio::time::Instant::now() + pools[start].acquire_timeout;
+
         for offset in 0..pools.len() {
             let index = (start + offset) % pools.len();
-            let timeout = pools[index].acquire_timeout;
-            let deadline = tokio::time::Instant::now() + timeout;
             match pools[index].acquire(deadline).await {
                 Ok(lease) => {
                     if let Some(state) = state {
@@ -1242,6 +1244,40 @@ mod tests {
 
                 pool.close().await;
                 server.abort();
+            }
+        }
+        #[tokio::test]
+        async fn a_group_acquire_shares_one_deadline_across_its_pools() {
+            // Both pools stall in their password provider until their deadline, so a
+            // per-pool deadline would take about twice the 300ms acquire timeout.
+            let provider = PasswordProvider::new(|_| std::future::pending());
+            let pools = vec![
+                provided_pool(5432, Duration::from_millis(300), provider.clone()),
+                provided_pool(5432, Duration::from_millis(300), provider),
+            ];
+            let group = Group::new(Mode::Configured);
+            assert!(group.pools.set(Arc::new(pools)).is_ok());
+
+            let manager = crate::db::DatabaseManager::new(&crate::config::database::Database::default(), "");
+            let entry = Entry::new(
+                None,
+                "grouped".into(),
+                Driver::Postgres,
+                ConnectionConfig::new("postgres://app@db/app"),
+                &manager,
+                Mode::Configured,
+            );
+
+            let started = Instant::now();
+            let result = group.acquire(&entry, None, None).await;
+            assert!(result.is_err(), "both pools are stalled, so the acquire fails");
+            assert!(
+                started.elapsed() < Duration::from_millis(550),
+                "the group waited {:?}: the second pool got a fresh deadline",
+                started.elapsed()
+            );
+            for pool in group.pools.get().unwrap().iter() {
+                pool.close().await;
             }
         }
     }
