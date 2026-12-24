@@ -335,9 +335,25 @@ fn redact(value: &mut Value) {
         Value::Object(values) => {
             for (key, value) in values {
                 let normalized = key.to_ascii_lowercase().replace(['_', '-', '.'], "");
-                if ["password", "secret", "token", "cookie", "authorization", "apikey"]
-                    .iter()
-                    .any(|key| normalized.contains(key))
+                if [
+                    "password",
+                    "secret",
+                    "token",
+                    "cookie",
+                    "authorization",
+                    "apikey",
+                    "key",
+                    "ssn",
+                    "card",
+                    "cvv",
+                    "pin",
+                    "credential",
+                    "session",
+                    "auth",
+                    "email",
+                ]
+                .iter()
+                .any(|key| normalized.contains(key))
                     || normalized == "head"
                 {
                     *value = json!("[REDACTED]");
@@ -348,5 +364,30 @@ fn redact(value: &mut Value) {
         }
         Value::Array(values) => values.iter_mut().for_each(redact),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn redact_covers_credentials_and_pii_key_names() {
+        let mut value = json!({
+            "privateKey": "k",
+            "cardNumber": "4242",
+            "cvv": "123",
+            "ssn": "078-05-1120",
+            "sessionId": "s",
+            "user": { "email": "a@b.c", "name": "Ann" },
+            "title": "Dashboard"
+        });
+        super::redact(&mut value);
+        for key in ["privateKey", "cardNumber", "cvv", "ssn", "sessionId"] {
+            assert_eq!(value[key], json!("[REDACTED]"), "{key}");
+        }
+        assert_eq!(value["user"]["email"], json!("[REDACTED]"));
+        assert_eq!(value["user"]["name"], json!("Ann"));
+        assert_eq!(value["title"], json!("Dashboard"));
     }
 }
