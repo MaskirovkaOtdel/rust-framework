@@ -545,3 +545,52 @@ async fn postgres_transactions_hold_listeners_until_commit() -> laravel::Result<
 async fn mysql_transactions_hold_listeners_until_commit() -> laravel::Result<()> {
     transaction_contract(ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?)).await
 }
+
+struct StockReserved {
+    id: i64,
+}
+
+async fn reserve_stock(event: Event<StockReserved>, records: Inject<Records>) -> laravel::Result<()> {
+    records.push(format!("reserved {}", event.id));
+    if event.id < 0 {
+        return Err(laravel::abort_with(409, "Out of stock"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn at_dispatch_listeners_keep_their_semantics_under_an_event_fake() -> laravel::Result<()> {
+    let app = configure()
+        .with_events(|events, _| {
+            events.listen_at_dispatch(reserve_stock);
+        })
+        .create();
+    let records = app.resolve::<Records>().await;
+    app.scope(async || {
+        let events = event::fake();
+
+        // The listener runs during dispatch, inside the transaction, even under the fake...
+        db::default_connection()?
+            .transaction({
+                let records = records.clone();
+                async move |_| {
+                    event::dispatch(StockReserved { id: 1 }).await?;
+                    assert_eq!(records.all(), ["reserved 1"]);
+                    Ok(())
+                }
+            })
+            .await?;
+        events.assert_dispatched::<StockReserved>();
+
+        // ...and its error fails the dispatch (and so the transaction) instead of being
+        // deferred past the commit, where it could no longer fail anything.
+        let error = db::default_connection()?
+            .transaction(async move |_| event::dispatch(StockReserved { id: -1 }).await)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Out of stock");
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    Ok(())
+}

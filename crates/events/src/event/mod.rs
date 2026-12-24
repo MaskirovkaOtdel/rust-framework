@@ -529,6 +529,13 @@ async fn hold(
 ) -> Result<()> {
     // A fake records the event at the commit, so a rolled-back event isn't recorded...
     if dispatcher.fakes.records(kind.id) {
+        // ...but `listen_at_dispatch` listeners keep their at-dispatch semantics under a
+        // fake too: they run synchronously, inside the transaction, and their error fails
+        // the dispatch. Only the recording (and the other listeners) wait for the commit.
+        // The deferred `run` is intercepted by the fake, so these listeners don't run twice.
+        dispatcher
+            .run_listeners(kind.id, Arc::clone(&event), |listener| listener.at_dispatch)
+            .await?;
         return failure
             .after_commit(async move { dispatcher.run(kind, event, options).await })
             .await;

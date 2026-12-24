@@ -18,7 +18,10 @@ use crate::testing::fake_stack::{FakeGuard, FakeStack};
 /// returns. Inside a database transaction, the fake records an event when the outermost
 /// transaction commits, and doesn't record it if the transaction rolls back. The exception is
 /// [`dispatch`](super::dispatch) of an [`#[event(at_dispatch)]`](derive@super::Event) event,
-/// which the fake records immediately.
+/// which the fake records immediately. Listeners registered with
+/// [`Dispatcher::listen_at_dispatch`](super::Dispatcher::listen_at_dispatch) are not faked
+/// away either: they still run at dispatch, inside the transaction, and their error still
+/// fails the dispatch.
 ///
 /// # Panics
 ///
