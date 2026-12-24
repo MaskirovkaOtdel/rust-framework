@@ -756,6 +756,30 @@ async fn a_decimal_field_is_indexed_filtered_and_sorted_as_a_number() {
 }
 
 #[tokio::test]
+async fn typesense_with_a_limit_of_zero_still_reports_the_total() {
+    let directory = crate::support::TempDir::new("search-typesense-limit-zero");
+    let app = app(&directory, typesense()).await;
+    app.scope(async || {
+        let http = client::fake()
+            .with(
+                "typesense.test:8108/collections/articles/documents/search*",
+                json!({ "hits": [{ "document": { "id": "2" } }], "found": 2 }),
+            )
+            .prevent_stray_requests();
+
+        // `limit(0)` returns no documents, but the total and the raw response still
+        // describe the matches, as they do on Meilisearch and Turbopuffer.
+        let raw = Article::search("rust").limit(0).raw().await?;
+        assert_eq!(raw["found"], json!(2));
+        assert!(Article::search("rust").limit(0).get().await?.is_empty());
+        assert_eq!(http.sent().len(), 2, "each limit(0) search asked the engine once");
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn typesense_creates_the_collection_on_the_first_write_and_reads_text_keys() {
     let directory = crate::support::TempDir::new("search-typesense");
     let app = app(&directory, typesense()).await;

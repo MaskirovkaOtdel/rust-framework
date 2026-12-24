@@ -136,6 +136,11 @@ impl Engine for Typesense {
         let mut first: Option<Json> = None;
         let mut total = 0;
         let mut start = offset;
+        // A `limit` of 0 asks for no documents, but `total` and the raw response still have
+        // to describe the matches, as they do on the other engines: probe with a one-result
+        // page and keep none of it.
+        let probe = limit == 0;
+        let limit = if probe { 1 } else { limit };
         while start < offset + limit {
             let wanted = (offset + limit - start).min(MAX_PER_PAGE);
             let mut page = parameters.clone();
@@ -154,7 +159,9 @@ impl Engine for Typesense {
             let hits = ids(&raw);
             total = raw["found"].as_u64().unwrap_or_default();
             let short = (hits.len() as u64) < wanted;
-            keys.extend(hits);
+            if !probe {
+                keys.extend(hits);
+            }
             first.get_or_insert(raw);
             if short {
                 break;
