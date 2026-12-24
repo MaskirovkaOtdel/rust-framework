@@ -13,6 +13,17 @@ use crate::error::Result;
 use crate::html::{escape, write_escaped};
 use crate::session::Session;
 
+/// The escaping for one template in an environment: none for plain-text
+/// renders, otherwise MiniJinja's own per-extension default (HTML for
+/// `.html`/`.xml`, JSON for `.json`, none for `.txt` and friends).
+fn auto_escape(plain_text: bool, template_name: &str) -> AutoEscape {
+    if plain_text {
+        AutoEscape::None
+    } else {
+        minijinja::default_auto_escape_callback(template_name)
+    }
+}
+
 pub(crate) type Configure = Arc<dyn Fn(&mut Environment<'static>) + Send + Sync>;
 
 /// Renders views in Jinja's syntax with `MiniJinja`. It is the default engine, for `.html`
@@ -116,12 +127,11 @@ impl MiniJinja {
         let extension = template.extension().to_owned();
         environment.set_loader(move |name| load(&finder, &extension, name));
 
-        let escape = if template.is_plain_text() {
-            AutoEscape::None
-        } else {
-            AutoEscape::Html
-        };
-        environment.set_auto_escape_callback(move |_| escape);
+        // Escaping follows each template's own name/extension, not the root
+        // template's: this engine can be registered for `txt`/`json`/`xml`
+        // views too, and those must not get HTML entities baked in.
+        let plain_text = template.is_plain_text();
+        environment.set_auto_escape_callback(move |name| auto_escape(plain_text, name));
         environment.set_formatter(format);
 
         environment.set_undefined_behavior(UndefinedBehavior::SemiStrict);
@@ -575,4 +585,17 @@ fn hidden_helpers<'e>(
 
 fn helper_error(error: &crate::Error) -> minijinja::Error {
     minijinja::Error::new(ErrorKind::InvalidOperation, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use minijinja::AutoEscape;
+
+    #[test]
+    fn auto_escape_follows_the_template_extension() {
+        assert_eq!(super::auto_escape(false, "note.txt"), AutoEscape::None);
+        assert_eq!(super::auto_escape(false, "data.json"), AutoEscape::Json);
+        assert_eq!(super::auto_escape(false, "page.html"), AutoEscape::Html);
+        assert_eq!(super::auto_escape(true, "page.html"), AutoEscape::None);
+    }
 }
