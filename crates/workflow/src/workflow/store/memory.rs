@@ -67,10 +67,16 @@ impl State {
         let Some(kept) = self.runs.get_mut(&id) else {
             return;
         };
-        if let Some(key) = kept.unique.take() {
-            self.unique.remove(&key);
-        }
         let (status, purge) = (kept.run.status, kept.run.purge);
+        if let Some(key) = &kept.unique {
+            self.unique.remove(key);
+        }
+        // A failed run that can be retried keeps its key on the run, though no
+        // longer in the map: `retry` registers it again, so the retried run
+        // holds it while it runs, as it did the first time...
+        if status != Status::Failed || purge {
+            kept.unique = None;
+        }
         if purge {
             for entry in &mut kept.entries {
                 entry.output = None;
@@ -305,13 +311,30 @@ impl Store for MemoryStore {
 
     async fn retry(&self, id: RunId, now: Timestamp) -> Result<bool> {
         let mut state = self.state();
-        let Some(kept) = state
+        let Some(key) = state
             .runs
-            .get_mut(&id)
+            .get(&id)
             .filter(|kept| kept.run.status == Status::Failed && !kept.run.purge)
+            .map(|kept| kept.unique.clone())
         else {
             return Ok(false);
         };
+        // Hold the run's unique key again before it becomes unfinished, or a
+        // duplicate start slips in while the retried run is active. Another
+        // run may have taken the key while this one sat failed; that run holds
+        // it now, and this retry can't proceed until it finishes...
+        if let Some(key) = &key {
+            match state.unique.get(key) {
+                Some(holder) if *holder != id => {
+                    return Err(crate::error::fail(format!(
+                        "the workflow run `{id}` can't take back its unique key `{key}`, which the unfinished run `{holder}` now holds"
+                    )));
+                }
+                _ => {}
+            }
+            state.unique.insert(key.clone(), id);
+        }
+        let kept = state.runs.get_mut(&id).expect("the run was checked above");
         kept.run.status = Status::Pending;
         kept.run.error = None;
         kept.run.wake_at = Some(now);

@@ -19,6 +19,12 @@ const CHUNK: usize = 200;
 /// the number it read, and how many times a claim tries to take a token that changes hands.
 const RESUME_TRIES: usize = 10;
 
+/// The attribute a failed run's unique key is kept under while the run sits
+/// finished, so `retry` can give the key back. The runs table's `unique_key`
+/// itself is cleared when a run finishes - a finished run holds no key - and
+/// this attribute is hidden from the run's own attributes when they're read.
+const RETRIED_UNIQUE_ATTRIBUTE: &str = "laravel:retried-unique-key";
+
 const RUN_COLUMNS: [&str; 13] = [
     "id",
     "workflow",
@@ -263,6 +269,9 @@ impl DatabaseStore {
                 .get()
                 .await?;
             for (id, name, value) in attributes {
+                if name == RETRIED_UNIQUE_ATTRIBUTE {
+                    continue;
+                }
                 if let Some(&index) = by_id.get(id.as_str()) {
                     runs[index].attributes.insert(name, value);
                 }
@@ -282,6 +291,16 @@ impl DatabaseStore {
             .filter(col("status").is_in(from.iter().map(|status| status.as_str()).collect::<Vec<_>>()));
         if let Some(lease) = lease {
             query = query.filter(col("lease_token").eq(lease.as_str()));
+        }
+        if record.status == Status::Failed && !record.purge {
+            // Keep the key a failed run held, under a reserved attribute, so
+            // `retry` can hold it again; the update below clears `unique_key`
+            // itself, as a finished run holds no key...
+            let held: Option<String> = self.run(&key)?.value("unique_key").await?;
+            if let Some(held) = held {
+                self.write_attributes(&key, &BTreeMap::from([(RETRIED_UNIQUE_ATTRIBUTE.to_owned(), held)]))
+                    .await?;
+            }
         }
         let finished = query
             .update(values! {
@@ -647,18 +666,50 @@ impl Store for DatabaseStore {
 
     async fn retry(&self, id: RunId, now: Timestamp) -> Result<bool> {
         let key = id.to_string();
-        let retried = self
-            .run(&key)?
-            .filter(col("status").eq(Status::Failed.as_str()) & col("purge_data").eq(false))
-            .update(values! {
-                status: Status::Pending.as_str(),
-                error: None::<String>,
-                wake_at: now,
-                finished_at: None::<Timestamp>,
-            })
+        // Give the run its unique key back as it becomes unfinished, or a
+        // duplicate start slips in while the retried run is active. The key
+        // was kept under a reserved attribute when the run failed. If another
+        // run took the key in the meantime, the unique index rejects this
+        // update and the retry fails rather than running alongside it...
+        let kept_key: Option<String> = self
+            .attributes()?
+            .filter(col("run_id").eq(key.as_str()) & col("name").eq(RETRIED_UNIQUE_ATTRIBUTE))
+            .value("value")
             .await?;
+        let pending = self
+            .run(&key)?
+            .filter(col("status").eq(Status::Failed.as_str()) & col("purge_data").eq(false));
+        let retried = match &kept_key {
+            Some(kept_key) => {
+                pending
+                    .update(values! {
+                        status: Status::Pending.as_str(),
+                        error: None::<String>,
+                        wake_at: now,
+                        finished_at: None::<Timestamp>,
+                        unique_key: kept_key.as_str(),
+                    })
+                    .await?
+            }
+            None => {
+                pending
+                    .update(values! {
+                        status: Status::Pending.as_str(),
+                        error: None::<String>,
+                        wake_at: now,
+                        finished_at: None::<Timestamp>,
+                    })
+                    .await?
+            }
+        };
         if retried == 0 {
             return Ok(false);
+        }
+        if kept_key.is_some() {
+            self.attributes()?
+                .filter(col("run_id").eq(key.as_str()) & col("name").eq(RETRIED_UNIQUE_ATTRIBUTE))
+                .delete()
+                .await?;
         }
         self.steps()?
             .filter(col("run_id").eq(key) & col("status").eq(EntryStatus::Failed.as_str()))

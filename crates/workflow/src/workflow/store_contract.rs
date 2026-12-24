@@ -258,6 +258,34 @@ pub async fn contract(store: &dyn ErasedStore) {
     assert!(store.cancel(first, None, now).await.unwrap());
     assert_eq!(store.create(unique(third)).await.unwrap(), Created::Saved);
 
+    // A retried run holds its unique key again, so a duplicate start joins
+    // the retried run instead of starting alongside it...
+    let (revived, duplicate) = (RunId::generate(), RunId::generate());
+    let unique_run = |id| NewRun {
+        unique: Some("orders.99".into()),
+        ..new_run(id, now)
+    };
+    assert_eq!(store.create(unique_run(revived)).await.unwrap(), Created::Saved);
+    let Claim::Claimed {
+        lease: revived_lease, ..
+    } = store.claim(revived, Duration::ZERO).await.unwrap()
+    else {
+        panic!("the unique run takes its lease");
+    };
+    assert!(
+        store
+            .release(revived, &revived_lease, Outcome::Failed { error: "boom".into() }, now)
+            .await
+            .unwrap()
+    );
+    assert!(store.retry(revived, now).await.unwrap());
+    assert_eq!(
+        store.create(unique_run(duplicate)).await.unwrap(),
+        Created::Existing(revived)
+    );
+    assert_eq!(store.find(duplicate).await.unwrap(), None);
+    assert!(store.cancel(revived, None, now).await.unwrap());
+
     // A purged run loses its data when it finishes, and can't be retried...
     let purged = RunId::generate();
     let run = NewRun {
