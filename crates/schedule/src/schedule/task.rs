@@ -506,9 +506,15 @@ impl Task {
         {
             let seconds = i64::from(seconds);
             let next = (timestamp.as_second().div_euclid(seconds) + 1) * seconds;
-            return Timestamp::from_second(next)
-                .ok()
-                .map(|time| time.to_zoned_datetime(TimeZone::UTC));
+            // The aligned second can fall in a minute the expression doesn't match - the
+            // last repeat of an eligible hour, say - so only report it when the
+            // expression matches the candidate too, and fall back to the next
+            // matching minute otherwise...
+            if let Ok(candidate) = Timestamp::from_second(next)
+                && expression.matches(candidate)
+            {
+                return Some(candidate.to_zoned_datetime(TimeZone::UTC));
+            }
         }
         expression.next(timestamp)
     }
@@ -800,4 +806,40 @@ inventory::submit! {
             None => Summary::new("signal", "the process exited with a signal"),
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repeating_task() -> Task {
+        let mut task = Task::new("repeating".to_owned(), Action::Shell("true".to_owned()));
+        task.fields = [
+            "*".to_owned(),
+            "0".to_owned(),
+            "*".to_owned(),
+            "*".to_owned(),
+            "*".to_owned(),
+        ];
+        task.repeat_seconds = Some(30);
+        task
+    }
+
+    #[test]
+    fn next_run_never_reports_a_minute_the_expression_does_not_match() {
+        let task = repeating_task();
+        // 00:59:45 is in the task's only eligible hour, but the next aligned
+        // second, 01:00:00, is not, so the next run is the next day's 00:00:00...
+        let at: Timestamp = "2026-01-01T00:59:45Z".parse().unwrap();
+        let next = task.next_run(at).expect("the task runs again");
+        assert_eq!(next.strftime("%Y-%m-%d %H:%M:%S").to_string(), "2026-01-02 00:00:00");
+    }
+
+    #[test]
+    fn next_run_still_reports_aligned_seconds_inside_a_matching_minute() {
+        let task = repeating_task();
+        let at: Timestamp = "2026-01-01T00:30:45Z".parse().unwrap();
+        let next = task.next_run(at).expect("the task runs again");
+        assert_eq!(next.strftime("%Y-%m-%d %H:%M:%S").to_string(), "2026-01-01 00:31:00");
+    }
 }
