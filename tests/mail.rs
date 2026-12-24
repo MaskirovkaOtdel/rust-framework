@@ -584,6 +584,30 @@ async fn invalid_messages_fail_before_any_transport_runs() {
 }
 
 #[tokio::test]
+async fn resend_rejects_a_bcc_only_email_before_any_delivery_attempt() {
+    let root = views();
+    let app = configure(&root).create();
+    app.scope(async || {
+        let http = client::fake().with("api.resend.com/emails", resend_accepts("re_never_sent"));
+
+        // A bcc-only email has a recipient, so it passes the generic recipient check,
+        // but Resend requires a non-empty `to`: it must fail locally, not as a
+        // provider 422 at delivery time.
+        let error = mail::mailer("resend")
+            .bcc("audit@acme.test")
+            .send(Message::new().subject("Audit copy").text("Hi"))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("no `to` recipients"),
+            "unexpected error: {error}"
+        );
+        http.assert_sent_count(0);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn resend_receives_every_field_with_the_email_id_as_its_idempotency_key() {
     let root = views();
     root.write("resources/logo.png", "logo bytes");

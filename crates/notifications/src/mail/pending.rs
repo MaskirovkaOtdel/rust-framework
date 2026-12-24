@@ -263,6 +263,15 @@ impl PendingMail {
         if email.recipient_count() == 0 {
             return Err(crate::error::fail("the email has no recipients"));
         }
+        // Resend's API requires a non-empty `to`, so a cc/bcc-only email would pass the
+        // check above and fail with a provider 422 at delivery time (burning the queued
+        // retry path) instead of failing locally like every other field check. The
+        // raw-MIME transports don't have this requirement, so scope it to this driver.
+        if &*mailer.driver == "resend" && email.to().is_empty() {
+            return Err(crate::error::fail(
+                "the email has no `to` recipients, which the `resend` mailer requires: add a `to` recipient, or send it with another mailer",
+            ));
+        }
 
         Ok(Rendered {
             mailer,
