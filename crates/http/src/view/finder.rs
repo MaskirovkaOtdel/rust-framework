@@ -241,7 +241,10 @@ impl ViewFinder {
                 let (path, embedded, found) = match location {
                     Location::Directory(directory) => {
                         let path = directory.join(relative);
-                        let found = path.is_file();
+                        // A symlink inside the views directory must not lead
+                        // out of it: only count the file when its real path
+                        // stays under the directory it was found in.
+                        let found = path.is_file() && stays_inside(directory, &path);
                         (path, None, found)
                     }
                     Location::Embedded(files) => {
@@ -287,6 +290,14 @@ impl ViewFinder {
         };
         Ok((vec![overrides, source], view))
     }
+}
+
+/// Whether `path`'s real (canonicalised) location stays inside `directory`.
+fn stays_inside(directory: &Path, path: &Path) -> bool {
+    let (Ok(directory), Ok(path)) = (directory.canonicalize(), path.canonicalize()) else {
+        return false;
+    };
+    path.starts_with(directory)
 }
 
 /// A name's parts, split on the separator and joined as a relative path.
@@ -393,6 +404,24 @@ mod tests {
             );
         }
         assert!(finder.find("pages.about").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_out_of_the_views_directory_are_not_followed() {
+        {
+            let (finder, root) = finder("symlink", &["secret.html", "views/home.html"]);
+            std::os::unix::fs::symlink(root.join("secret.html"), root.join("views/escaped.html")).unwrap();
+
+            assert!(matches!(finder.find("escaped"), Err(ViewError::NotFound { .. })));
+        }
+
+        // A symlink that stays inside the views directory still resolves.
+        {
+            let (finder, root) = finder("symlink-inside", &["views/real.html"]);
+            std::os::unix::fs::symlink(root.join("views/real.html"), root.join("views/alias.html")).unwrap();
+            assert!(finder.find("alias").is_ok());
+        }
     }
 
     static EMBEDDED: &[(&str, &[u8])] = &[("welcome.html", b"embedded")];
