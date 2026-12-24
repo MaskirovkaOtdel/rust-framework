@@ -86,6 +86,8 @@ impl Lock {
     }
 
     /// Wait this long between attempts while [blocking](Self::block). Defaults to 250 milliseconds.
+    /// The wait must be longer than zero: [blocking](Self::block) with a zero wait between
+    /// attempts fails instead of spinning on the store for the whole wait.
     #[must_use]
     pub fn between_attempts(mut self, wait: impl Into<ZonedDateTimeArithmetic>) -> Self {
         self.between_attempts = exact_duration(wait);
@@ -443,6 +445,15 @@ impl Block<'_> {
 
     /// Try to take the lock until the wait runs out, through `guard` when a callback runs holding it.
     async fn wait(self, mut guard: Option<&mut ReleaseOnDrop<'_>>) -> Result<()> {
+        // A zero wait between attempts would loop on `sleep(ZERO)` plus a full store
+        // round-trip until the wait ran out, hammering the store. Reject it the way a
+        // zero lock duration is rejected in `positive_ttl`.
+        if self.lock.between_attempts.is_zero() {
+            return Err(crate::error::fail(format!(
+                "the cache lock `{}` needs a wait between attempts longer than zero",
+                self.lock.name
+            )));
+        }
         let started = tokio::time::Instant::now();
 
         loop {

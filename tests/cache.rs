@@ -760,6 +760,27 @@ async fn block_waits_for_the_lock_or_times_out() -> laravel::Result<()> {
 }
 
 #[tokio::test]
+async fn block_rejects_a_zero_wait_between_attempts() -> laravel::Result<()> {
+    app()
+        .scope(async || {
+            let store = cache::manager().default_store()?;
+            let holder = store.lock("reports", MINUTE);
+            assert!(holder.acquire().await?);
+
+            let waiter = store.lock("reports", MINUTE).between_attempts(Duration::ZERO);
+            let error = waiter.block(Duration::from_secs(5)).await.unwrap_err();
+            assert!(
+                error.to_string().contains("wait between attempts longer than zero"),
+                "a zero poll interval is rejected, not spun on: {error}"
+            );
+            assert!(!error.is::<LockTimeout>());
+            assert!(holder.release().await?);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn a_lock_that_timed_out_can_be_taken_again_and_stays_held() -> laravel::Result<()> {
     app()
         .scope(async || {
