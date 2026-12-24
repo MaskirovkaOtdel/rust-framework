@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::io::AsyncWriteExt as _;
 
@@ -340,6 +341,9 @@ struct Client {
     /// Arguments before the command's own, such as `--host=127.0.0.1`.
     connect: Vec<OsString>,
     env: Vec<(&'static str, OsString)>,
+    /// How long one client run may take before it's killed: the connection's acquire
+    /// timeout, so a hung client can't hang a dump or a migration forever.
+    timeout: Duration,
     /// MySQL's option file with the password, which lives as long as the client.
     #[cfg(feature = "database-mysql")]
     _defaults: Option<tempfile::NamedTempFile>,
@@ -353,10 +357,11 @@ struct Client {
 }
 
 impl Client {
-    fn new(connect: Vec<OsString>, env: Vec<(&'static str, OsString)>) -> Self {
+    fn new(connect: Vec<OsString>, env: Vec<(&'static str, OsString)>, timeout: Duration) -> Self {
         Self {
             connect,
             env,
+            timeout,
             #[cfg(feature = "database-mysql")]
             _defaults: None,
             #[cfg(feature = "database-mysql")]
@@ -406,7 +411,7 @@ impl Client {
             format!("--username={}", options.username).into(),
             format!("--dbname={database}").into(),
         ];
-        Ok(Self::new(connect, env))
+        Ok(Self::new(connect, env, *connection.configuration().acquire_timeout))
     }
 
     /// `mysqldump` and `mysql` read the password and the root certificate from a private option
@@ -452,7 +457,7 @@ impl Client {
             env.push(("LIBMYSQL_ENABLE_CLEARTEXT_PLUGIN", OsString::from("1")));
         }
 
-        let mut client = Self::new(connect, env);
+        let mut client = Self::new(connect, env, *connection.configuration().acquire_timeout);
         client._defaults = Some(defaults);
         client.database = database.to_owned();
         client.mariadb = connection.driver() == Driver::MariaDb;
@@ -466,7 +471,11 @@ impl Client {
             #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
             _ => return Err(crate::error::fail("database connection doesn't use SQLite")),
         };
-        let mut client = Self::new(vec![options.filename.as_os_str().into()], Vec::new());
+        let mut client = Self::new(
+            vec![options.filename.as_os_str().into()],
+            Vec::new(),
+            *connection.configuration().acquire_timeout,
+        );
         client.in_memory = options.in_memory || options.filename == Path::new(":memory:");
         Ok(client)
     }
@@ -560,9 +569,21 @@ impl Client {
                 let _ = input.write_all(stdin).await;
             }
         };
-        let ((), output) = tokio::join!(write, child.wait_with_output());
-        let output =
-            output.map_err(|error| Failure::Error(crate::error::fail(format!("`{program}` failed: {error}"))))?;
+        // Bound the whole run by the client's timeout: dropping the future drops the
+        // child, and `kill_on_drop` then kills a client that would otherwise hang the
+        // dump (or the migration loading one) forever.
+        let output = tokio::time::timeout(self.timeout, async {
+            let ((), output) = tokio::join!(write, child.wait_with_output());
+            output
+        })
+        .await
+        .map_err(|_| {
+            Failure::Error(crate::error::fail(format!(
+                "`{program}` didn't finish within {} seconds; it was killed",
+                self.timeout.as_secs()
+            )))
+        })?
+        .map_err(|error| Failure::Error(crate::error::fail(format!("`{program}` failed: {error}"))))?;
         if output.status.success() {
             Ok(output.stdout)
         } else {
@@ -681,6 +702,25 @@ mod tests {
         ] {
             assert_eq!(root(url, false), None, "{url}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dump_client_that_hangs_is_killed_at_its_timeout() {
+        use std::time::{Duration, Instant};
+
+        let client = Client::new(Vec::new(), Vec::new(), Duration::from_millis(150));
+        let started = Instant::now();
+        let error = client.run("sh", &["-c", "sleep 30"], None).await.unwrap_err();
+        assert!(
+            error.to_string().contains("didn't finish"),
+            "expected a timeout error, got {error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the client ran for {:?} instead of being killed at its timeout",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
