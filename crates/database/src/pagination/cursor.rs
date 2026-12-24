@@ -342,7 +342,24 @@ where
                     query::cursor_at(first, &orders, false).map_err(|error| error.at(location))?,
                     query::cursor_at(last, &orders, true).map_err(|error| error.at(location))?,
                 )),
-                _ => None,
+                // An empty page has no row to take edges from, but the cursor it was
+                // fetched with still names the boundary row: the page before it lies on
+                // one side of that row and the page after it on the other. Without this,
+                // an empty page strands the reader - no cursor either way - and a
+                // backwards empty page even reports `has_more_pages()` with no next
+                // cursor to follow.
+                _ => cursor.as_ref().map(|cursor| {
+                    (
+                        Cursor {
+                            values: cursor.values.clone(),
+                            points_to_next: false,
+                        },
+                        Cursor {
+                            values: cursor.values.clone(),
+                            points_to_next: true,
+                        },
+                    )
+                }),
             };
 
             Ok(CursorPaginator {

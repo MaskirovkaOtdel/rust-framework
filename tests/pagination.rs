@@ -705,6 +705,62 @@ async fn cursor_contract(app: Application) -> laravel::Result<()> {
 }
 
 #[tokio::test]
+async fn empty_cursor_pages_keep_their_navigation() -> laravel::Result<()> {
+    let mut connection = ConnectionConfig::new("sqlite::memory:");
+    connection.max_connections = 1;
+    cursor_app(connection)
+        .scope(async || {
+            seed_articles().await?;
+
+            let first = headlines().cursor_paginate::<Headline>(2).await?;
+            assert_eq!(titles_of(&first, title), ["E", "D"]);
+            let next = first.next_cursor().unwrap();
+
+            // Everything after D disappears before the next page is fetched.
+            db::default_connection()?
+                .query("DELETE FROM articles WHERE title IN ('A', 'B', 'C')")
+                .statement()
+                .await?;
+
+            let empty = headlines().cursor_paginate::<Headline>(2).cursor(next).await?;
+            assert!(empty.items().is_empty());
+            assert!(!empty.has_more_pages());
+            assert_eq!(empty.next_cursor(), None);
+            let back = empty.previous_cursor().expect("an empty page still points back");
+            let restored = headlines().cursor_paginate::<Headline>(2).cursor(back).await?;
+            // The fallback cursor sits on D, the boundary row the empty page was fetched
+            // after, and a cursor excludes its own row - so the page back holds the rows
+            // before D, as a normal page's previous cursor excludes its first row.
+            assert_eq!(titles_of(&restored, title), ["E"]);
+
+            // And the other way: a backwards page past the first row is empty, but the
+            // page after it exists, so it must say so *and* hand out its cursor.
+            seed_articles().await?;
+            let first = headlines().cursor_paginate::<Headline>(2).await?;
+            let second = headlines()
+                .cursor_paginate::<Headline>(2)
+                .cursor(first.next_cursor())
+                .await?;
+            assert_eq!(titles_of(&second, title), ["C", "B"]);
+            let before_first = second.previous_cursor().unwrap();
+            db::default_connection()?
+                .query("DELETE FROM articles WHERE title IN ('D', 'E')")
+                .statement()
+                .await?;
+            let empty = headlines().cursor_paginate::<Headline>(2).cursor(before_first).await?;
+            assert!(empty.items().is_empty());
+            assert!(empty.has_more_pages());
+            let forward = empty
+                .next_cursor()
+                .expect("a backwards empty page still points forward");
+            let restored = headlines().cursor_paginate::<Headline>(2).cursor(forward).await?;
+            assert_eq!(titles_of(&restored, title), ["B", "A"]);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn borrowed_cursor_inputs_fetch_the_same_page() -> laravel::Result<()> {
     let mut connection = ConnectionConfig::new("sqlite::memory:");
     connection.max_connections = 1;
