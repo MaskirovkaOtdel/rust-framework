@@ -280,7 +280,21 @@ pub(super) async fn settle<F: Feature>(
     let json = value.to_json()?;
     let text = json.to_string();
     let replace = match stored {
-        Some(_) => true,
+        Some(_) => {
+            // The replace path used to `set` unconditionally, so two concurrent checks
+            // that both found the undecodable row each resolved their own value, each
+            // returned it, and the store kept whichever wrote last. Arbitrate it like
+            // the first-store path instead: drop the undecodable row, then let the
+            // store's insert-if-absent `add` pick the single winner every check returns.
+            store.forget(F::NAME, &key).await?;
+            match store.add(F::NAME, &key, &text).await? {
+                None => false,
+                Some(earlier) => match decode::<F::Value>(&earlier) {
+                    Some((value, json)) => return Ok(publish(context, F::NAME, key, value, json)),
+                    None => true,
+                },
+            }
+        }
         None => match store.add(F::NAME, &key, &text).await? {
             None => false,
             Some(earlier) => match decode::<F::Value>(&earlier) {

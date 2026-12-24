@@ -1453,3 +1453,36 @@ async fn option_scopes_check_user_or_guest_features_directly() -> laravel::Resul
 
     Ok(())
 }
+
+/// A flag whose resolver returns a fresh value on every run, like a lottery draw.
+#[flag]
+async fn dice_roll(member: &Member) -> laravel::Result<String> {
+    let _ = member;
+    Ok(format!("roll-{}", resolution().await?))
+}
+
+#[tokio::test]
+async fn concurrent_checks_of_an_undecodable_value_converge_on_one_replacement() -> laravel::Result<()> {
+    let store = SharedStore::default();
+    // A stored value that no longer decodes for a `String` flag...
+    store
+        .rows()
+        .insert(("dice_roll".to_owned(), ScopeKey::new("members", 3)), "123".to_owned());
+    let app = app_with_shared_store(&store, "shared");
+
+    let member = Member { id: 3 };
+    let (first, second) = tokio::join!(
+        app.scope(async || member.features().value(dice_roll).await),
+        app.scope(async || Member { id: 3 }.features().value(dice_roll).await),
+    );
+    let (first, second) = (first?, second?);
+
+    assert_eq!(first, second, "both concurrent checks return the arbitrated value");
+    assert_eq!(
+        store.value("dice_roll", 3).as_deref(),
+        Some(serde_json::to_string(&first).unwrap().as_str()),
+        "the store keeps the value both checks returned"
+    );
+
+    Ok(())
+}
