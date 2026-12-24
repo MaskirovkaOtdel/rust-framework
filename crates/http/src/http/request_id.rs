@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::FromRequestParts;
@@ -38,11 +39,20 @@ impl RequestId {
         let mut bytes = [0_u8; 16];
 
         if getrandom::fill(&mut bytes).is_err() {
+            // Weaker fallback guarantee: if the OS RNG fails, the ID is only
+            // as unpredictable as the clock. Mixing in a process-wide counter
+            // and the PID at least keeps IDs unique within the process (two
+            // requests in the same clock tick no longer collide) and makes
+            // them harder to guess than a bare timestamp.
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
-            bytes = nanos.to_be_bytes();
+            bytes = fallback_bytes(
+                nanos,
+                FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed),
+                std::process::id(),
+            );
         }
 
         let mut hex = [0_u8; 32];
@@ -71,6 +81,16 @@ impl RequestIdInternals for RequestId {
     fn into_header_value(self) -> HeaderValue {
         self.0
     }
+}
+
+/// Counts fallback ID generations, so the RNG-failure path never repeats an ID.
+static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of an ID generated without the OS RNG: the timestamp mixed with
+/// a per-process counter and the PID, so same-tick generations still differ.
+fn fallback_bytes(nanos: u128, counter: u64, pid: u32) -> [u8; 16] {
+    let mixed = nanos ^ u128::from(counter).rotate_left(64) ^ u128::from(pid).rotate_left(32);
+    mixed.to_be_bytes()
 }
 
 /// Whether a client's ID is safe to keep. The logs include the ID, so it's accepted only when it
@@ -120,6 +140,14 @@ mod tests {
     #[test]
     fn new_ids_are_unique() {
         assert_ne!(RequestId::of(&HeaderMap::new()), RequestId::of(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn fallback_ids_differ_within_the_same_clock_tick() {
+        let nanos = 1_700_000_000_000_000_000_u128;
+        assert_ne!(fallback_bytes(nanos, 0, 42), fallback_bytes(nanos, 1, 42));
+        assert_ne!(fallback_bytes(nanos, 0, 42), fallback_bytes(nanos, 0, 43));
+        assert_ne!(fallback_bytes(nanos, 0, 42), fallback_bytes(nanos + 1, 0, 42));
     }
 
     #[test]
