@@ -91,8 +91,25 @@ impl PendingRequest {
                 "the HTTP request has no URL: start it with a verb, such as `get(url)`",
             )));
         };
+        // The absolute check is on the scheme, case-insensitively: `HTTPS://...`
+        // is absolute too, and must not be mangled into the base path.
+        let is_absolute = url
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"));
+        // A relative URL must stay under the base URL's prefix: parsing
+        // normalises dot segments, so a `.` or `..` segment would walk out
+        // of the configured prefix (the traversal `url_parameters` blocks
+        // for placeholder values).
+        if self.base_url.is_some() && !is_absolute {
+            let path = url.split(['?', '#']).next().unwrap_or(url);
+            if path.split('/').any(|segment| segment == "." || segment == "..") {
+                return Err(Error::Invalid(InvalidRequest::new(format!(
+                    "the HTTP request's relative URL `{url}` can't contain `.` or `..` segments: it would escape the base URL"
+                ))));
+            }
+        }
         let joined = match &self.base_url {
-            Some(base_url) if !url.starts_with("http://") && !url.starts_with("https://") => {
+            Some(base_url) if !is_absolute => {
                 format!("{}/{}", base_url.trim_end_matches('/'), url.trim_start_matches('/'))
             }
             _ => url.to_owned(),
@@ -725,5 +742,31 @@ impl fmt::Debug for PendingRequest {
             .field("ensure_successful", &self.ensure_successful)
             .field("redact_url", &self.redact_url)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::http::client::Client;
+
+    #[test]
+    fn relative_urls_cant_escape_the_base_url_prefix() {
+        let client = Client::new().base_url("https://example.com/v1");
+        for url in ["/../admin", "../admin", "/./users", "a/../../admin"] {
+            assert!(client.get(url).url().is_err(), "{url}");
+        }
+        assert_eq!(
+            client.get("/users").url().unwrap().as_str(),
+            "https://example.com/v1/users"
+        );
+    }
+
+    #[test]
+    fn absolute_urls_are_recognised_case_insensitively() {
+        let client = Client::new().base_url("https://example.com/v1");
+        assert_eq!(
+            client.get("HTTPS://other.example.com/x").url().unwrap().as_str(),
+            "https://other.example.com/x"
+        );
     }
 }
