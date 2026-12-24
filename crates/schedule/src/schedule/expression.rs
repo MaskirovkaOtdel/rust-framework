@@ -23,16 +23,39 @@ impl Expression {
     }
 
     pub(super) fn matches(&self, timestamp: Timestamp) -> bool {
-        self.0
-            .iter()
-            .any(|expression| expression.matches(timestamp).unwrap_or(false))
+        self.0.iter().any(|expression| match expression.matches(timestamp) {
+            Ok(matches) => matches,
+            Err(error) => {
+                // An evaluation error isn't a non-match: a task whose expression
+                // can't be evaluated would otherwise silently never run, with
+                // nothing anywhere saying why...
+                tracing::warn!(
+                    target: crate::foundation::telemetry::SCHEDULE_TARGET,
+                    %error,
+                    %timestamp,
+                    "A cron expression couldn't be evaluated, so the task is treated as not due"
+                );
+                false
+            }
+        })
     }
 
     pub(super) fn next(&self, timestamp: Timestamp) -> Option<ZonedDateTime> {
         let next = self
             .0
             .iter()
-            .filter_map(|expression| expression.find_next(timestamp).ok())
+            .filter_map(|expression| match expression.find_next(timestamp) {
+                Ok(next) => Some(next),
+                Err(error) => {
+                    tracing::warn!(
+                        target: crate::foundation::telemetry::SCHEDULE_TARGET,
+                        %error,
+                        %timestamp,
+                        "A cron expression couldn't be evaluated, so it has no next run"
+                    );
+                    None
+                }
+            })
             .map(|next| next.timestamp())
             .min()?;
 
