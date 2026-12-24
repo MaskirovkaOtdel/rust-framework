@@ -571,7 +571,7 @@ struct PreparedRows<M> {
 /// Prepares `query`'s model `SELECT`, folding any correlatable aggregate loaders into the `SELECT`
 /// list and returning the remaining loaders that run after the models are read.
 fn prepared_rows<M: Model>(query: &Builder<M>, location: &'static Location<'static>) -> Result<PreparedRows<M>> {
-    let mut rows = query.model_rows();
+    let mut rows = query.model_rows().called_at(location);
     let mut inlined = Vec::new();
     let mut loaders = Vec::with_capacity(query.eager.len());
     let mut next_alias = 0usize;
