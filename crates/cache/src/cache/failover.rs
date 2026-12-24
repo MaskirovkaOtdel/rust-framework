@@ -141,6 +141,10 @@ impl Store for FailoverStore {
         self.attempt(|store| store.forget(key)).await
     }
 
+    async fn take(&self, key: &str) -> Result<Option<String>> {
+        self.attempt(|store| store.take(key)).await
+    }
+
     async fn flush(&self) -> Result<()> {
         self.attempt(|store| store.flush()).await
     }

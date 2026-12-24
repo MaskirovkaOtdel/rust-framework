@@ -29,6 +29,10 @@ impl Store for LazyStore {
         self.get().await?.forget(key).await
     }
 
+    async fn take(&self, key: &str) -> Result<Option<String>> {
+        self.get().await?.take(key).await
+    }
+
     async fn flush(&self) -> Result<()> {
         self.get().await?.flush().await
     }

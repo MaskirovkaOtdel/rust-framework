@@ -103,6 +103,29 @@ pub trait Store: Send + Sync + 'static {
     /// Fails when the store can't be written.
     fn forget(&self, key: &str) -> impl Future<Output = Result<bool>> + Send;
 
+    /// Remove a key and return the value it had, in one step where the store can.
+    ///
+    /// By default it reads and then forgets, which is not one step: a value stored
+    /// between the two can be removed without ever being returned. Stores that can
+    /// take atomically override it (the memory store removes under its lock, the
+    /// Redis store uses `GETDEL`), and [`Repository::pull`](super::Repository) relies
+    /// on the override. A custom store that doesn't override it keeps the racy
+    /// default, so override it wherever the backend has a get-and-delete.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store can't be read or written.
+    fn take(&self, key: &str) -> impl Future<Output = Result<Option<String>>> + Send {
+        async move {
+            let value = self.get(key).await?;
+            if value.is_some() {
+                self.forget(key).await?;
+            }
+
+            Ok(value)
+        }
+    }
+
     /// Remove every value in the store, whatever its prefix. Locks stay held.
     ///
     /// # Errors
@@ -297,6 +320,10 @@ impl<S: Store> Store for Arc<S> {
         self.as_ref().forget(key).await
     }
 
+    async fn take(&self, key: &str) -> Result<Option<String>> {
+        self.as_ref().take(key).await
+    }
+
     async fn flush(&self) -> Result<()> {
         self.as_ref().flush().await
     }
@@ -457,6 +484,7 @@ pub trait ErasedStore: Send + Sync {
     fn add<'a>(&'a self, key: &'a str, value: String, ttl: Duration) -> BoxFuture<'a, Result<bool>>;
     fn increment<'a>(&'a self, key: &'a str, by: i64) -> BoxFuture<'a, Result<Option<i64>>>;
     fn forget<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<bool>>;
+    fn take<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>>>;
     fn flush(&self) -> BoxFuture<'_, Result<()>>;
     fn increment_or_add<'a>(&'a self, key: &'a str, by: i64, ttl: Duration) -> BoxFuture<'a, Result<i64>>;
     fn compare_and_swap<'a>(
@@ -496,6 +524,10 @@ impl<S: Store> ErasedStore for S {
 
     fn forget<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<bool>> {
         Box::pin(Store::forget(self, key))
+    }
+
+    fn take<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(Store::take(self, key))
     }
 
     fn flush(&self) -> BoxFuture<'_, Result<()>> {

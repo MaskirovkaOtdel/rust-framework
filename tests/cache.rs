@@ -981,3 +981,21 @@ async fn cache_prune_runs_on_any_store() -> laravel::Result<()> {
     assert_eq!(app.scope(async || cache::get::<i64>("kept").await).await?, Some(1));
     Ok(())
 }
+
+#[tokio::test]
+async fn pull_takes_the_value_so_a_second_pull_finds_nothing() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        let cache = cache::manager().default_store()?;
+
+        cache.put("token", "one-time", MINUTE).await?;
+        assert_eq!(cache.pull::<String>("token").await?, Some("one-time".to_owned()));
+        assert!(!cache.has("token").await?, "pull removed the value it returned");
+        assert_eq!(cache.pull::<String>("token").await?, None);
+        assert_eq!(cache.pull::<String>("missing").await?, None);
+
+        Ok(())
+    })
+    .await
+}

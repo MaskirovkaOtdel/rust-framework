@@ -138,6 +138,12 @@ impl Store for RedisStore {
         Ok(self.connection()?.del(key).await.map_err(self.failed())? > 0)
     }
 
+    async fn take(&self, key: &str) -> Result<Option<String>> {
+        // `GETDEL` removes and returns in one command, so a value stored by another
+        // writer after the read can't be deleted unseen.
+        self.connection()?.get_del(key).await.map_err(self.failed())
+    }
+
     async fn flush(&self) -> Result<()> {
         self.connection()?.flushdb().await.map_err(self.failed())
     }

@@ -122,6 +122,17 @@ impl Store for MemoryStore {
             .is_some_and(|entry| entry.is_live(now)))
     }
 
+    async fn take(&self, key: &str) -> Result<Option<String>> {
+        let now = crate::clock::system_now();
+        let mut entries = self.entries();
+        let live = entries.live(key, now).map(|entry| entry.value.clone());
+        if live.is_some() {
+            entries.values.remove(key);
+        }
+
+        Ok(live)
+    }
+
     async fn flush(&self) -> Result<()> {
         self.entries().values.clear();
 
@@ -267,6 +278,20 @@ mod tests {
 
         assert!(store.entries().values.len() < 80, "expired values were swept");
         assert_eq!(store.get("79").await.unwrap().as_deref(), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn take_returns_and_removes_a_value_in_one_step() {
+        let store = MemoryStore::default();
+        store.put("key", "1".into(), MINUTE).await.unwrap();
+
+        assert_eq!(store.take("key").await.unwrap().as_deref(), Some("1"));
+        assert_eq!(store.get("key").await.unwrap(), None);
+        assert_eq!(store.take("key").await.unwrap(), None, "a second take finds nothing");
+
+        // A value stored after a take is a different value, never the taken one's ghost.
+        store.put("key", "2".into(), MINUTE).await.unwrap();
+        assert_eq!(store.take("key").await.unwrap().as_deref(), Some("2"));
     }
 
     #[tokio::test]

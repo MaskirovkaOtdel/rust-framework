@@ -179,10 +179,18 @@ impl Repository {
     ///
     /// Panics outside an application context.
     pub async fn pull<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
-        let value = self.get(key).await?;
-        self.forget(key).await?;
+        let context = context();
+        let prefixed = self.key(key);
+        let span = self.span("cache.get", Some(key));
+        // One store-level take, not a get followed by a forget: the pair could delete
+        // a newer value another writer stored in between, and return the older one.
+        let value = self.trace(&span, self.store.take(&prefixed)).await?;
+        self.forget_memoized(&context, [prefixed.as_str()]);
+        let Some(value) = value else {
+            return Ok(None);
+        };
 
-        Ok(value)
+        Ok(Some(self.decode(&span, key, &value)?))
     }
 
     /// Store a value for `ttl`, such as `5.minutes()` with [`ToSpan`](crate::time::ToSpan) in
