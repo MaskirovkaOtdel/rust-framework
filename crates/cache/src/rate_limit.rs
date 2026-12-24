@@ -32,7 +32,8 @@ impl Limit {
     ///
     /// # Panics
     ///
-    /// Panics when `max` is zero.
+    /// Panics when `max` is zero, or when `max` exceeds the span in nanoseconds
+    /// (the bucket counts in whole nanoseconds, so a larger limit couldn't be counted).
     #[must_use]
     #[track_caller]
     pub const fn per_second(max: u32) -> Self {
@@ -43,7 +44,8 @@ impl Limit {
     ///
     /// # Panics
     ///
-    /// Panics when `max` is zero.
+    /// Panics when `max` is zero, or when `max` exceeds the span in nanoseconds
+    /// (the bucket counts in whole nanoseconds, so a larger limit couldn't be counted).
     #[must_use]
     #[track_caller]
     pub const fn per_minute(max: u32) -> Self {
@@ -54,7 +56,8 @@ impl Limit {
     ///
     /// # Panics
     ///
-    /// Panics when `max` is zero.
+    /// Panics when `max` is zero, or when `max` exceeds the span in nanoseconds
+    /// (the bucket counts in whole nanoseconds, so a larger limit couldn't be counted).
     #[must_use]
     #[track_caller]
     pub const fn per_hour(max: u32) -> Self {
@@ -65,7 +68,8 @@ impl Limit {
     ///
     /// # Panics
     ///
-    /// Panics when `max` is zero.
+    /// Panics when `max` is zero, or when `max` exceeds the span in nanoseconds
+    /// (the bucket counts in whole nanoseconds, so a larger limit couldn't be counted).
     #[must_use]
     #[track_caller]
     pub const fn per_day(max: u32) -> Self {
@@ -76,7 +80,9 @@ impl Limit {
     ///
     /// # Panics
     ///
-    /// Panics when `max` is zero, or the span is shorter than a millisecond.
+    /// Panics when `max` is zero, the span is shorter than a millisecond, or `max`
+    /// exceeds the span in nanoseconds (the bucket counts in whole nanoseconds, so a
+    /// larger limit couldn't be counted).
     #[must_use]
     #[track_caller]
     pub fn per(max: u32, span: impl Into<ZonedDateTimeArithmetic>) -> Self {
@@ -89,6 +95,14 @@ impl Limit {
     const fn new(max: u32, millis: u64) -> Self {
         assert!(max > 0, "a rate limit must allow at least one attempt");
         assert!(millis > 0, "a rate limit's span must be at least a millisecond");
+        // The bucket counts in whole nanoseconds: one attempt comes back every
+        // `span / max` nanoseconds, and that interval can't go below 1. A larger `max`
+        // would silently cap the bucket at one attempt per nanosecond of the span
+        // instead of allowing `max`, so refuse it here rather than miscount.
+        assert!(
+            max as u64 <= millis.saturating_mul(1_000_000),
+            "a rate limit can't allow more attempts than its span has nanoseconds"
+        );
 
         Self { max, millis }
     }
@@ -506,6 +520,28 @@ mod tests {
         assert_eq!((allowed, wait), (1, 3_600 * SECOND));
         assert!(rate.decide(stored, 3_600 * SECOND - 1).is_err());
         assert!(rate.decide(stored, 3_600 * SECOND).is_ok());
+    }
+
+    #[test]
+    #[should_panic(expected = "more attempts than its span has nanoseconds")]
+    fn a_limit_beyond_its_spans_nanoseconds_is_refused_instead_of_silently_capped() {
+        // Regression: the interval clamped to 1ns, so this bucket quietly allowed
+        // 1,000,000 attempts (the span in ns) instead of the 10,000,000 asked for.
+        let _ = Limit::per(10_000_000, Duration::from_millis(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "more attempts than its span has nanoseconds")]
+    fn per_second_refuses_a_max_beyond_a_seconds_nanoseconds() {
+        let _ = Limit::per_second(u32::MAX);
+    }
+
+    #[test]
+    fn a_limit_equal_to_its_spans_nanoseconds_is_still_allowed() {
+        // The boundary itself counts exactly: one attempt per nanosecond.
+        let rate = Rate::of(Limit::per(1_000_000, Duration::from_millis(1)));
+        assert_eq!(rate.interval, 1);
+        assert_eq!(burst(rate, None, 0).0, 1_000_000);
     }
 
     #[test]
