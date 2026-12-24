@@ -76,8 +76,25 @@ pub(super) fn retry_job<'a>(
     job: &'a FailedJob,
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
-        requeue(manager, &job.connection, &job.queue, &job.payload).await?;
-        failed.forget(job.id).await.map(drop)
+        // Claim the failed record before pushing anything back. Pushing first and
+        // forgetting second - across two stores, with no transaction - duplicates
+        // the job whenever the process stops, or the forget fails, in between:
+        // the record is still there, so the next retry pushes a second copy.
+        // Forgetting first is the claim - only the retry that removes the record
+        // pushes - and a failed push puts the record back, so a job is lost only
+        // if the process stops in the moment between the two...
+        if !failed.forget(job.id).await? {
+            return Err(crate::error::fail(format!(
+                "the failed job `{}` was already retried",
+                job.id
+            )));
+        }
+        if let Err(error) = requeue(manager, &job.connection, &job.queue, &job.payload).await {
+            let _ = failed.record(job).await;
+            return Err(error);
+        }
+
+        Ok(())
     })
 }
 
