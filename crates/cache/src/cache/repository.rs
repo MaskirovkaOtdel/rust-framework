@@ -585,8 +585,8 @@ impl Repository {
 
         if let (Some(value), Some(created)) = (value, created)
             && let Ok(value) = serde_json::from_str::<T>(&value)
+            && let Ok(created) = serde_json::from_str::<i64>(&created)
         {
-            let created: i64 = serde_json::from_str(&created)?;
             if milliseconds_now() < created.saturating_add(milliseconds(fresh)) {
                 return Ok(value);
             }

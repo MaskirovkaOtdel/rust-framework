@@ -981,3 +981,28 @@ async fn cache_prune_runs_on_any_store() -> laravel::Result<()> {
     assert_eq!(app.scope(async || cache::get::<i64>("kept").await).await?, Some(1));
     Ok(())
 }
+
+#[tokio::test]
+async fn flexible_recomputes_when_the_created_marker_is_unparseable() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        let cache = cache::manager().default_store()?;
+
+        // A foreign or older writer (or a user key collision) leaves a non-integer at the
+        // internal `created` key. Before the fix every `flexible` call errored on parsing it
+        // and never recomputed, until the entry's stale TTL expired.
+        cache.put("stats", 41, HOUR).await?;
+        cache.put("laravel:flexible:created:stats", "x", HOUR).await?;
+
+        let value: i64 = cache.flexible("stats", MINUTE, HOUR, async || Ok(42)).await?;
+        assert_eq!(value, 42, "an unparseable created marker counts as a miss");
+
+        // The recompute rewrote the marker, so the next call serves the fresh value.
+        let value: i64 = cache.flexible("stats", MINUTE, HOUR, async || Ok(43)).await?;
+        assert_eq!(value, 42);
+
+        Ok(())
+    })
+    .await
+}
