@@ -80,32 +80,28 @@ pub(super) async fn drive(
             },
             () = sleep_until(deadline.unwrap_or(started)), if deadline.is_some() => {
                 let timeout = timeout.unwrap_or_default();
-                return Err(kill(child, sink, command, timeout, false).await.into());
+                return Err(kill(child, sink, command, timeout, false, &mut Pipes { stdout: &mut stdout, stderr: &mut stderr, stdout_buffer: &mut stdout_buffer, stderr_buffer: &mut stderr_buffer }).await.into());
             }
             () = sleep_until(idle_deadline.unwrap_or(started)), if idle_deadline.is_some() => {
                 let timeout = idle_timeout.unwrap_or_default();
-                return Err(kill(child, sink, command, timeout, true).await.into());
+                return Err(kill(child, sink, command, timeout, true, &mut Pipes { stdout: &mut stdout, stderr: &mut stderr, stdout_buffer: &mut stdout_buffer, stderr_buffer: &mut stderr_buffer }).await.into());
             }
         }
     };
     // The process has been reaped, so later signals fail rather than go nowhere...
     drop(controls);
 
-    let drained = Instant::now() + DRAIN;
-    while (stdout.is_some() || stderr.is_some()) && Instant::now() < drained {
-        tokio::select! {
-            biased;
-            read = read(&mut stdout, &mut stdout_buffer), if stdout.is_some() => {
-                let read = read.with_context(|| format!("failed to read the output of `{command}`"))?;
-                received(&mut sink, OutputKind::Stdout, &mut stdout, &stdout_buffer[..read]);
-            }
-            read = read(&mut stderr, &mut stderr_buffer), if stderr.is_some() => {
-                let read = read.with_context(|| format!("failed to read the error output of `{command}`"))?;
-                received(&mut sink, OutputKind::Stderr, &mut stderr, &stderr_buffer[..read]);
-            }
-            () = sleep_until(drained) => {}
-        }
-    }
+    drain(
+        &mut sink,
+        &command,
+        &mut Pipes {
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            stdout_buffer: &mut stdout_buffer,
+            stderr_buffer: &mut stderr_buffer,
+        },
+    )
+    .await?;
     sink.finish(OutputKind::Stdout);
     sink.finish(OutputKind::Stderr);
 
@@ -128,15 +124,64 @@ fn received<T>(sink: &mut Sink, kind: OutputKind, pipe: &mut Option<T>, bytes: &
     true
 }
 
-async fn kill(
+/// A process's output pipes and the buffers reads from them land in, passed
+/// around together so the helpers below stay within a handful of arguments.
+struct Pipes<'a, O, E>
+where
+    O: AsyncRead + Unpin,
+    E: AsyncRead + Unpin,
+{
+    stdout: &'a mut Option<O>,
+    stderr: &'a mut Option<E>,
+    stdout_buffer: &'a mut [u8],
+    stderr_buffer: &'a mut [u8],
+}
+
+/// Read whatever a process wrote but hasn't been read yet, for up to [`DRAIN`].
+/// Used after a process exits and after one is killed, so output still sitting
+/// in the pipes at that moment reaches the sink either way.
+async fn drain<O, E>(sink: &mut Sink, command: &str, pipes: &mut Pipes<'_, O, E>) -> Result<()>
+where
+    O: AsyncRead + Unpin,
+    E: AsyncRead + Unpin,
+{
+    let drained = Instant::now() + DRAIN;
+    while (pipes.stdout.is_some() || pipes.stderr.is_some()) && Instant::now() < drained {
+        tokio::select! {
+            biased;
+            read = read(pipes.stdout, pipes.stdout_buffer), if pipes.stdout.is_some() => {
+                let read = read.with_context(|| format!("failed to read the output of `{command}`"))?;
+                received(sink, OutputKind::Stdout, pipes.stdout, &pipes.stdout_buffer[..read]);
+            }
+            read = read(pipes.stderr, pipes.stderr_buffer), if pipes.stderr.is_some() => {
+                let read = read.with_context(|| format!("failed to read the error output of `{command}`"))?;
+                received(sink, OutputKind::Stderr, pipes.stderr, &pipes.stderr_buffer[..read]);
+            }
+            () = sleep_until(drained) => {}
+        }
+    }
+
+    Ok(())
+}
+
+async fn kill<O, E>(
     mut child: ProcessGroup,
     mut sink: Sink,
     command: String,
     timeout: Duration,
     idle: bool,
-) -> ProcessTimedOut {
+    pipes: &mut Pipes<'_, O, E>,
+) -> ProcessTimedOut
+where
+    O: AsyncRead + Unpin,
+    E: AsyncRead + Unpin,
+{
     child.kill();
     let _ = child.0.wait().await;
+    // The killed process may have written output that is still sitting in the
+    // pipes; drain it briefly, as the post-exit path does, before finishing,
+    // or that output is lost...
+    let _ = drain(&mut sink, &command, pipes).await;
     sink.finish(OutputKind::Stdout);
     sink.finish(OutputKind::Stderr);
 
@@ -340,6 +385,46 @@ mod tests {
 
     fn chunk(kind: OutputKind, text: &str) -> Output {
         Output::new(kind, text)
+    }
+
+    #[tokio::test]
+    async fn drain_reads_output_still_sitting_in_the_pipe() {
+        // A process that wrote and exited before anyone read: everything it
+        // wrote is still in the pipe, and draining it - as the kill path now
+        // does after killing - delivers it all...
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("printf 'written before the kill'")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        child.wait().await.unwrap();
+
+        let (mut sink, chunks) = collecting();
+        let mut stdout_buffer = vec![0; 8192];
+        let mut stderr_buffer = vec![0; 8192];
+        drain(
+            &mut sink,
+            "sh",
+            &mut Pipes {
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                stdout_buffer: &mut stdout_buffer,
+                stderr_buffer: &mut stderr_buffer,
+            },
+        )
+        .await
+        .unwrap();
+        sink.finish(OutputKind::Stdout);
+        sink.finish(OutputKind::Stderr);
+
+        assert_eq!(
+            *chunks.lock().unwrap(),
+            [chunk(OutputKind::Stdout, "written before the kill")]
+        );
     }
 
     #[test]
