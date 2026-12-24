@@ -533,6 +533,23 @@ fn encode_mysql_datetime(dt: DateTime, time_precision: u8) -> Result<MyValue, Da
     ))
 }
 
+/// Decode a MySQL `VECTOR` value: one little-endian `f32` per four bytes. A trailing
+/// partial component means the value is corrupt, so it fails instead of silently
+/// decoding to fewer dimensions than were stored (as the PostgreSQL driver does).
+fn vector_from_bytes(bytes: &[u8]) -> crate::Result<Vec<f32>> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(crate::error::fail(
+            "MySQL VECTOR payload length is not a multiple of 4 bytes",
+        ));
+    }
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&chunk| f32::from_le_bytes(chunk))
+        .collect())
+}
+
 pub(crate) struct MySqlRow(NativeRow);
 
 impl fmt::Debug for MySqlRow {
@@ -726,13 +743,7 @@ impl MySqlRow {
     }
 
     pub(crate) fn decode_vector(&self, index: usize) -> crate::Result<Vec<f32>> {
-        let bytes = self.decode_bytes(index)?;
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&chunk| f32::from_le_bytes(chunk))
-            .collect())
+        vector_from_bytes(&self.decode_bytes(index)?)
     }
 
     pub(crate) fn decode_date(&self, index: usize) -> crate::Result<Date> {
@@ -918,6 +929,21 @@ mod tests {
 
         let plain: [Value<'static>; 2] = [Value::Text(Some(Cow::Borrowed("a"))), Value::BigInteger(Some(1))];
         assert!(matches!(rewrite_vector_placeholders(sql2, &plain), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn decode_vector_rejects_a_trailing_partial_component() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1.5f32.to_le_bytes());
+        bytes.extend_from_slice(&[0x00, 0x00]);
+        let error = vector_from_bytes(&bytes).unwrap_err();
+        assert!(error.to_string().contains("not a multiple of 4"), "{error}");
+
+        let mut whole = Vec::new();
+        whole.extend_from_slice(&1.5f32.to_le_bytes());
+        whole.extend_from_slice(&(-2.25f32).to_le_bytes());
+        assert_eq!(vector_from_bytes(&whole).unwrap(), [1.5, -2.25]);
+        assert_eq!(vector_from_bytes(&[]).unwrap(), Vec::<f32>::new());
     }
 
     #[test]
