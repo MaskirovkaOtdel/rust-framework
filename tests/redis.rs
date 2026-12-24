@@ -432,6 +432,7 @@ async fn top_level_helpers_run_everyday_commands_on_the_default_connection() {
                     redis::set("name", "Taylor").await?;
                     redis::set_ex("token", "abc", 1.minute()).await?;
                     redis::set_ex("short", "xyz", 250.milliseconds()).await?;
+                    redis::set_ex("gone", "abc", Duration::ZERO).await?;
                     assert!(redis::set_nx("lock", "1").await?);
                     assert_eq!(redis::del(&["a", "b"]).await?, 2);
                     assert!(redis::exists("name").await?);
@@ -484,6 +485,7 @@ async fn top_level_helpers_run_everyday_commands_on_the_default_connection() {
             vec!["SET", "name", "Taylor"],
             vec!["SETEX", "token", "60", "abc"],
             vec!["SETEX", "short", "1", "xyz"],
+            vec!["DEL", "gone"],
             vec!["SETNX", "lock", "1"],
             vec!["DEL", "a", "b"],
             vec!["EXISTS", "name"],

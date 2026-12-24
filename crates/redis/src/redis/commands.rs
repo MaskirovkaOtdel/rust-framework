@@ -46,6 +46,10 @@ pub async fn set<K: ToSingleRedisArg + Send + Sync, V: ToSingleRedisArg + Send +
 /// `5.minutes()`).
 ///
 /// Sub-second positive durations round up to one second to match Redis's `SETEX` granularity.
+/// A zero TTL (which a negative span also collapses to) deletes `key` instead of storing
+/// `value`, matching what [`expire`] with a zero TTL does to an existing key: Redis rejects
+/// `SETEX key 0 value` with an "invalid expire time" server error, so the zero case is
+/// defined here rather than leaked from the server.
 ///
 /// # Errors
 ///
@@ -60,7 +64,14 @@ pub async fn set_ex<K: ToSingleRedisArg + Send + Sync, V: ToSingleRedisArg + Sen
     value: V,
     ttl: impl Into<ZonedDateTimeArithmetic>,
 ) -> Result<()> {
-    Ok(default_connection()?.set_ex(key, value, seconds(ttl)).await?)
+    let mut connection = default_connection()?;
+    let seconds = seconds(ttl);
+    if seconds == 0 {
+        let _: usize = connection.command("DEL").arg(key).await?;
+        return Ok(());
+    }
+
+    Ok(connection.set_ex(key, value, seconds).await?)
 }
 
 /// Set `key` to `value` on the default Redis connection only if `key` doesn't already exist.
