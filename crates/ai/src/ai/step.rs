@@ -148,7 +148,7 @@ pub struct StepResponse {
     /// Continuation handle for the next step (e.g. OpenAI `previous_response_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation_token: Option<String>,
-    /// Provider replay blocks (Anthropic thinking blocks, OpenAI reasoning items).
+    /// Provider replay blocks (Anthropic content blocks, OpenAI reasoning items).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replay_blocks: Vec<ReplayBlock>,
     /// Citations returned in this step.

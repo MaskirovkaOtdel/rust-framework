@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use futures_util::StreamExt;
 use laravel::ai::{
     self, Agent, AgentOptions, AnonymousAgent, Approval, Decisions, Event, FailedToolCall, Keep, Message, Middleware,
-    Modality, Model, Next, PendingStep, ProviderOptions, ProviderTarget, Prune, ReasoningEffort, Reply, Schema,
-    StepEvent, StepRequest, StepResponse, StepResult, StepStream, Stop, StoppedBy, TextProvider, Tool, ToolChoice,
-    ToolContext, ToolOutput, Tools, Usage,
+    Modality, Model, Next, PendingStep, ProviderOptions, ProviderTarget, Prune, ReasoningEffort, ReplayBlock, Reply,
+    Schema, StepEvent, StepRequest, StepResponse, StepResult, StepStream, Stop, StoppedBy, TextProvider, Tool,
+    ToolChoice, ToolContext, ToolOutput, Tools, Usage,
 };
 use laravel::broadcast::Channel;
 use laravel::config::ai::{Ai, Anthropic, Gemini, LaravelCloud, OpenAi, OpenAiCompatible, ProviderConfig};
@@ -1144,6 +1144,144 @@ async fn anthropic_wire_adapter_sends_expected_request_and_parses_json_and_sse()
     .await;
 }
 
+fn anthropic_reply(stop_reason: &str, content: &Value) -> client::FakeResponse {
+    client::response().json(json!({ "id": "msg_1", "model": "m", "stop_reason": stop_reason, "content": content }))
+}
+
+fn anthropic_streamed_reply(stop_reason: &str, content: &Value) -> client::FakeResponse {
+    let mut events = Vec::new();
+    for (index, block) in content.as_array().unwrap().iter().enumerate() {
+        let mut start = block.clone();
+        let mut deltas = Vec::new();
+        match block["type"].as_str().unwrap() {
+            "text" => {
+                start = json!({ "type": "text", "text": "" });
+                deltas.push(json!({ "type": "text_delta", "text": block["text"] }));
+                for citation in block["citations"].as_array().into_iter().flatten() {
+                    deltas.push(json!({ "type": "citations_delta", "citation": citation }));
+                }
+            }
+            "tool_use" | "server_tool_use" => {
+                start["input"] = json!({});
+                deltas.push(json!({ "type": "input_json_delta", "partial_json": block["input"].to_string() }));
+            }
+            _ => {}
+        }
+        events.push(json!({ "type": "content_block_start", "index": index, "content_block": start }));
+        for delta in deltas {
+            events.push(json!({ "type": "content_block_delta", "index": index, "delta": delta }));
+        }
+        events.push(json!({ "type": "content_block_stop", "index": index }));
+    }
+    events.push(json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason } }));
+    events.push(json!({ "type": "message_stop" }));
+    let frames: Vec<String> = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+    client::response().body(frames.concat())
+}
+
+#[ai::tool]
+async fn save_note(text: String) -> Result<String> {
+    Ok(format!("Saved: {text}"))
+}
+
+#[tokio::test]
+async fn anthropic_turns_with_web_searches_go_back_unchanged() {
+    let search = |id: &str| json!({ "type": "server_tool_use", "id": id, "name": "web_search", "input": { "query": "Tulsa tax rate" } });
+    let results = |id: &str| {
+        json!({
+            "type": "web_search_tool_result", "tool_use_id": id,
+            "content": [{ "type": "web_search_result", "url": "https://example.com/tulsa", "title": "Tulsa", "encrypted_content": "EqgfCioIARgB", "page_age": null }]
+        })
+    };
+    let paused = json!([search("srvtoolu_1"), results("srvtoolu_1")]);
+    let calls_tool = json!([
+        { "type": "text", "text": "The rate is " },
+        { "type": "text", "text": "8.5%.", "citations": [{ "type": "web_search_result_location", "url": "https://example.com/tulsa", "title": "Tulsa", "encrypted_index": "Eo8B", "cited_text": "8.5%" }] },
+        search("srvtoolu_2"),
+        { "type": "tool_use", "id": "toolu_1", "name": "save_note", "input": { "text": "8.5%" } }
+    ]);
+    let done = json!([results("srvtoolu_2"), { "type": "text", "text": "Done." }]);
+
+    test_app()
+        .scope(async || {
+            for streaming in [false, true] {
+                let reply = if streaming {
+                    anthropic_streamed_reply
+                } else {
+                    anthropic_reply
+                };
+                let replies = client::sequence()
+                    .push(reply("pause_turn", &paused))
+                    .push(reply("tool_use", &calls_tool))
+                    .push(reply("end_turn", &done));
+                let http = client::fake().with("*", replies).prevent_stray_requests();
+
+                let pending = ai::prompt("Find the tax rate in Tulsa.")
+                    .provider(Anthropic::with_api_key("key").default_model("m"))
+                    .tool(ai::tools::web_search())
+                    .tool(save_note::tool())
+                    .prepare_step(|step| async move {
+                        let pruned =
+                            ai::prune_messages(&step.messages, &Prune::new().tool_calls(Keep::LastMessages(4)));
+                        Ok(step.replace_history(pruned))
+                    });
+                let response: ai::Response = if streaming {
+                    pending.stream().finish().await
+                } else {
+                    pending.await
+                }
+                .unwrap();
+
+                assert_eq!(response.output, "Done.");
+                let last: Value = serde_json::from_slice(http.sent()[2].body()).unwrap();
+                assert_eq!(last["messages"][1], json!({ "role": "assistant", "content": paused }));
+                assert_eq!(
+                    last["messages"][2],
+                    json!({ "role": "assistant", "content": calls_tool })
+                );
+                assert_eq!(last["messages"][3]["content"][0]["tool_use_id"], "toolu_1");
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn anthropic_leaves_out_searches_that_can_no_longer_be_answered() {
+    let search =
+        json!({ "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": { "query": "Tulsa" } });
+    let results = json!({ "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [] });
+    let looking = json!({ "type": "text", "text": "I'll look." });
+    let done = json!({ "type": "text", "text": "Done." });
+
+    test_app()
+        .scope(async || {
+            let replies = client::sequence()
+                .push(anthropic_reply("pause_turn", &json!([looking, search])))
+                .push(anthropic_reply("end_turn", &json!([done])))
+                .push(anthropic_reply("end_turn", &json!([done])));
+            let http = client::fake().with("*", replies).prevent_stray_requests();
+            let prompt = |text: &str| {
+                ai::prompt(text)
+                    .provider(Anthropic::with_api_key("key").default_model("m"))
+                    .tool(ai::tools::web_search())
+            };
+
+            // The step limit ends the turn before the search runs...
+            let paused: ai::Response = prompt("Find the tax rate.").max_steps(1).await.unwrap();
+            let _: ai::Response = prompt("Never mind.").messages(paused.messages).await.unwrap();
+
+            // The search was trimmed from the history, but its results weren't...
+            let mut trimmed = Message::assistant("Done.");
+            trimmed.replay_blocks = vec![ReplayBlock::new(results), ReplayBlock::new(done.clone())];
+            let _: ai::Response = prompt("Thanks.").messages(vec![trimmed]).await.unwrap();
+
+            let sent = |index: usize| serde_json::from_slice::<Value>(http.sent()[index].body()).unwrap();
+            assert_eq!(sent(1)["messages"][1]["content"], json!([looking]));
+            assert_eq!(sent(2)["messages"][0]["content"], json!([done]));
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn anthropic_sse_error_events_preserve_typed_errors_status_and_code() {
     use laravel::ai::{InsufficientCredits, Overloaded, ProviderError, RateLimited};
@@ -1819,7 +1957,7 @@ async fn failover_after_a_tool_step_continues_the_run_on_the_next_provider() {
 
 #[tokio::test]
 async fn laravel_cloud_gateway_routes_anthropic_and_open_responses_and_enforces_rules() {
-    use laravel::ai::{Attachment, ProviderOptions, ReplayBlock};
+    use laravel::ai::{Attachment, ProviderOptions};
 
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))

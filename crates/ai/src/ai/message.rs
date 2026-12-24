@@ -31,7 +31,7 @@ pub struct Message {
     pub role: Role,
     /// Ordered content parts (text, reasoning, attachments, tool calls, tool results, approvals).
     pub content: Vec<ContentPart>,
-    /// Opaque provider replay blocks (such as Anthropic thinking blocks or OpenAI reasoning items)
+    /// Opaque provider replay blocks (such as Anthropic content blocks or OpenAI reasoning items)
     /// carried across multi-step tool loops.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replay_blocks: Vec<ReplayBlock>,

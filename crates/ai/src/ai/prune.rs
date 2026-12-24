@@ -180,7 +180,12 @@ pub fn prune_messages(messages: &[Message], config: &Prune) -> Vec<Message> {
     }
 
     if config.remove_empty_messages {
-        out.retain(|message| !message.content.is_empty());
+        let mut originals = messages.iter();
+        out.retain(|message| {
+            let pruned = originals.next().is_some_and(|original| !original.content.is_empty());
+            // A turn paused before any text has no content, only replay blocks...
+            !message.content.is_empty() || (!pruned && !message.replay_blocks.is_empty())
+        });
     }
 
     out
