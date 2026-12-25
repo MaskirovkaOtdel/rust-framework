@@ -170,7 +170,9 @@ fn url_from_env(env: &Env) -> Option<String> {
         // Trim one trailing slash, as documented - but never mangle the value itself:
         // `trim_end_matches` turned `/` into "" and `http://` into `http:`.
         match url.strip_suffix('/') {
-            Some(trimmed) if !trimmed.is_empty() && !trimmed.ends_with(':') => trimmed.to_owned(),
+            Some(trimmed) if !trimmed.is_empty() && !trimmed.ends_with(':') && !trimmed.ends_with(":/") => {
+                trimmed.to_owned()
+            }
             _ => url,
         }
     })
