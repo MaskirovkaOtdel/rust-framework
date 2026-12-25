@@ -1456,9 +1456,9 @@ async fn option_scopes_check_user_or_guest_features_directly() -> laravel::Resul
 
 /// A flag whose resolver returns a fresh value on every run, like a lottery draw.
 #[flag]
-async fn dice_roll(member: &Member) -> laravel::Result<String> {
+async fn dice_roll(member: &Member) -> laravel::Result<Option<String>> {
     let _ = member;
-    Ok(format!("roll-{}", resolution().await?))
+    Ok(Some(format!("roll-{}", resolution().await?)))
 }
 
 #[tokio::test]
