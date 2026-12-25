@@ -299,17 +299,23 @@ impl Pool {
             if let Some(depth) = entry.pending_rollback_to {
                 if depth == 0 {
                     // Roll back in place so closing doesn't destroy a private in-memory SQLite database.
-                    // A failed rollback leaves the connection inside the abandoned transaction, so it
-                    // must not be handed out: the next transaction would compute its depth from fresh
-                    // state and BEGIN on a connection that is already in a transaction.
                     if entry.conn.execute_simple("ROLLBACK").await.is_err() {
-                        self.close_in_background(entry.conn);
-                        if self.test_pinned {
-                            return Err(DatabaseError::Protocol(
-                                "failed to roll back abandoned transaction on pinned test connection".into(),
-                            ));
+                        // A failed rollback only leaves the connection dirty when a transaction is
+                        // still open on it: the next transaction would compute its depth from fresh
+                        // state and BEGIN on a connection that is already in a transaction. When no
+                        // transaction is open, the rollback simply had nothing left to undo, the
+                        // connection is clean, and discarding it would destroy the private
+                        // in-memory database it holds, so hand it out as before.
+                        let still_in_transaction = entry.conn.transaction_active().await.unwrap_or(true);
+                        if still_in_transaction {
+                            self.close_in_background(entry.conn);
+                            if self.test_pinned {
+                                return Err(DatabaseError::Protocol(
+                                    "failed to roll back abandoned transaction on pinned test connection".into(),
+                                ));
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 } else {
                     let sql = super::transaction::rollback_savepoint_sql(depth);
@@ -960,7 +966,7 @@ mod tests {
         use crate::config::database::SqliteOptions;
 
         #[tokio::test]
-        async fn a_failed_checkout_rollback_discards_the_connection_instead_of_handing_it_out() {
+        async fn a_checkout_rollback_with_nothing_left_to_undo_keeps_the_in_memory_connection() {
             let pool = Pool::new(
                 DriverOptions::Sqlite(SqliteOptions::new()),
                 None,
@@ -983,17 +989,25 @@ mod tests {
             // End the abandoned transaction behind the pool's back, so the rollback the pool
             // queued for the next checkout has nothing to roll back and fails.
             {
-                let mut state = pool.state();
-                let entry = state.idle.first_mut().unwrap();
+                let mut entry = {
+                    let mut state = pool.state();
+                    state.idle.pop().unwrap()
+                };
                 assert_eq!(entry.pending_rollback_to, Some(0));
                 entry.conn.execute_simple("ROLLBACK").await.unwrap();
+                pool.state().idle.push(entry);
             }
 
-            // The pool must discard that connection and connect afresh rather than hand it
-            // out. A fresh private in-memory database has no `kept` table, so creating it
-            // again only succeeds on the new connection.
+            // That failed rollback leaves no transaction open, so the connection is clean and
+            // the pool hands it back with its database intact: closing it would destroy the
+            // private in-memory database, `kept` table and all. The table still being there
+            // proves the same connection came back, and a fresh transaction cycle proves it
+            // was not handed out stuck inside the abandoned one.
             let mut lease = pool.acquire(deadline).await.unwrap();
-            lease.execute_simple("CREATE TABLE kept (id INTEGER)").await.unwrap();
+            lease.execute_simple("INSERT INTO kept VALUES (2)").await.unwrap();
+            lease.execute_simple("BEGIN").await.unwrap();
+            lease.execute_simple("INSERT INTO kept VALUES (3)").await.unwrap();
+            lease.execute_simple("COMMIT").await.unwrap();
         }
     }
 
@@ -1288,6 +1302,199 @@ mod tests {
                 pool.close().await;
                 server.abort();
             }
+        }
+    }
+
+    #[cfg(feature = "database-postgres")]
+    mod postgres_checkout_reset {
+        use super::*;
+
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        use crate::config::database::{PostgresOptions, SslMode};
+
+        const PG_AUTH_AND_READY: &[u8] = &[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I'];
+
+        fn ready_for_query(status: u8) -> Vec<u8> {
+            vec![b'Z', 0, 0, 0, 5, status]
+        }
+
+        fn command_complete(tag: &str) -> Vec<u8> {
+            let mut out = vec![b'C'];
+            let len = (tag.len() + 5) as u32;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(tag.as_bytes());
+            out.push(0);
+            out
+        }
+
+        fn error_response(code: &str, message: &str) -> Vec<u8> {
+            let mut body = Vec::new();
+            for (field, value) in [(b'S', "ERROR"), (b'V', "ERROR"), (b'C', code), (b'M', message)] {
+                body.push(field);
+                body.extend_from_slice(value.as_bytes());
+                body.push(0);
+            }
+            body.push(0);
+            let mut out = vec![b'E'];
+            let len = (body.len() + 4) as u32;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&body);
+            out
+        }
+
+        /// A fake PostgreSQL server whose one session stays inside its transaction for the
+        /// whole test: it never receives a `COMMIT` or `ROLLBACK`, and every `ReadyForQuery`
+        /// reports `T`. It accepts the checkout savepoint when the connection is set up, lets
+        /// the next checkout's `RELEASE` consume it, and then refuses to recreate it the way a
+        /// server does when the transaction is in an aborted state (`25P02`).
+        async fn spawn_pg_server() -> (
+            u16,
+            Arc<AtomicUsize>,
+            Arc<StdMutex<Vec<String>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&connections);
+            let queries = Arc::new(StdMutex::new(Vec::new()));
+            let log = Arc::clone(&queries);
+
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    counter.fetch_add(1, Ordering::AcqRel);
+                    let log = Arc::clone(&log);
+                    tokio::spawn(async move {
+                        let mut len_buf = [0u8; 4];
+                        if stream.read_exact(&mut len_buf).await.is_err() {
+                            return;
+                        }
+                        let startup_len = u32::from_be_bytes(len_buf) as usize;
+                        let mut startup = vec![0u8; startup_len.saturating_sub(4)];
+                        if stream.read_exact(&mut startup).await.is_err() {
+                            return;
+                        }
+                        if stream.write_all(PG_AUTH_AND_READY).await.is_err() {
+                            return;
+                        }
+
+                        let mut savepoint_creations = 0usize;
+                        let mut header = [0u8; 5];
+                        while stream.read_exact(&mut header).await.is_ok() {
+                            let msg_len = u32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
+                            let mut body = vec![0u8; msg_len.saturating_sub(4)];
+                            if stream.read_exact(&mut body).await.is_err() {
+                                return;
+                            }
+                            if header[0] == b'X' {
+                                return;
+                            }
+                            if header[0] != b'Q' {
+                                continue;
+                            }
+
+                            let query = String::from_utf8_lossy(&body).trim_end_matches(['\0', ';']).to_string();
+                            log.lock().unwrap().push(query.clone());
+
+                            let reply = match query.as_str() {
+                                "SAVEPOINT laravel_checkout" => {
+                                    savepoint_creations += 1;
+                                    if savepoint_creations == 1 {
+                                        let mut out = command_complete("SAVEPOINT");
+                                        out.extend_from_slice(&ready_for_query(b'T'));
+                                        out
+                                    } else {
+                                        let mut out = error_response(
+                                            "25P02",
+                                            "current transaction is aborted, commands ignored until end of transaction block",
+                                        );
+                                        out.extend_from_slice(&ready_for_query(b'T'));
+                                        out
+                                    }
+                                }
+                                "BEGIN" => {
+                                    let mut out = command_complete("BEGIN");
+                                    out.extend_from_slice(&ready_for_query(b'T'));
+                                    out
+                                }
+                                _ => {
+                                    let mut out = command_complete("OK");
+                                    out.extend_from_slice(&ready_for_query(b'T'));
+                                    out
+                                }
+                            };
+                            if stream.write_all(&reply).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+
+            (port, connections, queries, task)
+        }
+
+        #[tokio::test]
+        async fn a_refused_checkout_savepoint_reset_keeps_the_connection_out_of_the_next_lease() {
+            let (port, connections, queries, server) = spawn_pg_server().await;
+
+            let mut pg = PostgresOptions::new();
+            pg.host = "127.0.0.1".into();
+            pg.port = port;
+            pg.ssl_mode = SslMode::Disable;
+
+            let pool = Pool::new(
+                DriverOptions::Postgres(pg),
+                None,
+                Arc::new(Vec::new()),
+                1,
+                Duration::from_secs(5),
+                None,
+                None,
+                true,
+            );
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+            let mut first = pool.acquire(deadline).await.unwrap();
+            first.mark_clean();
+            drop(first);
+
+            // Nobody ended the session's transaction: the server only refused to recreate
+            // the checkout savepoint the reset had just released. Handing the connection out
+            // anyway would issue the lease with `base_tx_depth = 1` on the promise of a
+            // savepoint that does not exist, so every later savepoint number is off by one
+            // and the next reset has nothing to roll back to.
+            let result = pool.acquire(deadline).await;
+            let Err(error) = result else {
+                panic!("expected the refused checkout reset to fail the acquire, got a lease: {result:?}");
+            };
+            assert!(matches!(error, DatabaseError::Protocol(_)), "got {error:?}");
+            assert!(
+                error.to_string().contains("failed to reset checkout savepoint"),
+                "got {error}"
+            );
+
+            assert_eq!(
+                queries.lock().unwrap().as_slice(),
+                [
+                    "SET TIME ZONE 'UTC'",
+                    "BEGIN",
+                    "SAVEPOINT laravel_checkout",
+                    "RELEASE SAVEPOINT laravel_checkout",
+                    "SAVEPOINT laravel_checkout",
+                ],
+                "the reset ran, and no COMMIT or ROLLBACK ever ended the transaction"
+            );
+            assert_eq!(connections.load(Ordering::Acquire), 1);
+
+            pool.close().await;
+            server.abort();
         }
     }
 }
