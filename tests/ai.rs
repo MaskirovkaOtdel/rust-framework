@@ -969,7 +969,7 @@ async fn structured_refund(agent: &StructuredRefundAgent, amount_cents: u64) -> 
 }
 
 fn needs_structured_refund_approval(_agent: &StructuredRefundAgent, amount_cents: &u64) -> Option<Approval> {
-    (*amount_cents > 0).then(|| Approval::required("Refund requires approval"))
+    (*amount_cents > 0).then(|| Approval::required(format!("Refund requires approval")))
 }
 
 #[ai::agent]
